@@ -271,7 +271,10 @@ static void sdl_grab_start(struct sdl2_console *scon)
     } else {
         sdl_hide_cursor(scon);
     }
-    SDL_SetWindowGrab(scon->real_window, SDL_TRUE);
+    /* Absolute positions do not need the pointer to be kept in the window */
+    if (!qemu_input_is_absolute(scon->dcl.con)) {
+        SDL_SetWindowGrab(scon->real_window, SDL_TRUE);
+    }
     gui_grab = 1;
     sdl_update_caption(scon);
 }
@@ -495,6 +498,20 @@ static void handle_textinput(SDL_Event *ev)
     }
 }
 
+/*
+ * The size of the area that mouse positions in events refer to. With an SDL
+ * renderer, SDL has already converted them to positions on the surface.
+ */
+static void sdl_get_mouse_area(struct sdl2_console *scon, int *w, int *h)
+{
+    if (scon->real_renderer) {
+        *w = surface_width(scon->surface);
+        *h = surface_height(scon->surface);
+    } else {
+        SDL_GetWindowSize(scon->real_window, w, h);
+    }
+}
+
 static void handle_mousemotion(SDL_Event *ev)
 {
     int max_x, max_y;
@@ -505,7 +522,7 @@ static void handle_mousemotion(SDL_Event *ev)
         return;
     }
 
-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+    sdl_get_mouse_area(scon, &scr_w, &scr_h);
     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
         max_x = scr_w - 1;
         max_y = scr_h - 1;
@@ -543,7 +560,7 @@ static void handle_mousebutton(SDL_Event *ev)
     }
 
     bev = &ev->button;
-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+    sdl_get_mouse_area(scon, &scr_w, &scr_h);
     x = (int64_t)bev->x * surface_width(scon->surface) / scr_w;
     y = (int64_t)bev->y * surface_height(scon->surface) / scr_h;
 

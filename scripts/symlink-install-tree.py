@@ -28,6 +28,10 @@ for source, dest in json.loads(out).items():
     try:
         os.symlink(source, bundle_dest)
     except BaseException as e:
+        if getattr(e, 'winerror', None) == 1314:
+            # Only for running QEMU from its build folder with its own firmware
+            print('Not making symbolic links, which needs Developer Mode')
+            break
         if not isinstance(e, OSError) or e.errno != errno.EEXIST:
             if os.name == 'nt':
                 print('Please enable Developer Mode to support soft link '

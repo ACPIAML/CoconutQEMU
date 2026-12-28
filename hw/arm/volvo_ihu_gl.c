@@ -21,6 +21,9 @@
 #include "qemu/osdep.h"
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#ifdef _WIN32
+#include <EGL/eglext_angle.h>
+#endif
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
 #include "qemu/bswap.h"
@@ -704,6 +707,21 @@ static bool render_init(void)
         EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
         EGL_NONE
     };
+#ifdef _WIN32
+    /* ANGLE, which draws with Direct3D 11. WARP is its software renderer. */
+    const char *warp = getenv("COCONUT_WARP");
+    const EGLenum platform = EGL_PLATFORM_ANGLE_ANGLE;
+    const EGLint display_attribs[] = {
+        EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
+        EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE,
+        warp ? EGL_PLATFORM_ANGLE_DEVICE_TYPE_D3D_WARP_ANGLE :
+               EGL_PLATFORM_ANGLE_DEVICE_TYPE_HARDWARE_ANGLE,
+        EGL_NONE
+    };
+#else
+    const EGLenum platform = EGL_PLATFORM_SURFACELESS_MESA;
+    const EGLint *display_attribs = NULL;
+#endif
     PFNEGLGETPLATFORMDISPLAYEXTPROC get_display =
         (void *)eglGetProcAddress("eglGetPlatformDisplayEXT");
     EGLint n = 0;
@@ -711,8 +729,7 @@ static bool render_init(void)
     if (!get_display) {
         return false;
     }
-    gl.display = get_display(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY,
-                             NULL);
+    gl.display = get_display(platform, EGL_DEFAULT_DISPLAY, display_attribs);
     return gl.display != EGL_NO_DISPLAY &&
            eglInitialize(gl.display, NULL, NULL) &&
            eglBindAPI(EGL_OPENGL_ES_API) &&
@@ -801,7 +818,15 @@ static void run_there(void (*run)(Call *), GuestThread *t, void *obj)
 
 static bool psc_has(const Call *c, const char *name)
 {
-    return memmem(c->blob, c->len, name, strlen(name) + 1) != NULL;
+    size_t size = strlen(name) + 1;
+
+    /* Windows has no memmem() */
+    for (size_t i = 0; i + size <= c->len; i++) {
+        if (!memcmp((const char *)c->blob + i, name, size)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static const char psc_fog[] =

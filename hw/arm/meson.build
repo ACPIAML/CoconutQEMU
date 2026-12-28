@@ -26,6 +26,11 @@ arm_common_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 
 arm_common_ss.add(when: 'CONFIG_RCAR_H2', if_true: files('rcar_h2.c', 'volvo_ihu.c', 'volvo_ihu_agent.c', 'volvo_ihu_bt.c', 'volvo_ihu_debug.c', 'volvo_ihu_devs.c', 'volvo_ihu_display.c', 'volvo_ihu_dsp.c'))
 ihu_egl = dependency('egl', method: 'pkg-config', required: false)
 ihu_gles = dependency('glesv2', method: 'pkg-config', required: false)
+if host_os == 'windows' and not ihu_egl.found()
+  # ANGLE, which has no such files
+  ihu_egl = cc.find_library('EGL', has_headers: 'EGL/egl.h', required: false)
+  ihu_gles = cc.find_library('GLESv2', has_headers: 'GLES3/gl3.h', required: false)
+endif
 if ihu_egl.found() and ihu_gles.found()
   arm_common_ss.add(when: 'CONFIG_RCAR_H2', if_true: [files('volvo_ihu_gl.c'), ihu_egl, ihu_gles])
 else

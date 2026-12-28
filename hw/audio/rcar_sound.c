@@ -15,6 +15,7 @@
 #include "hw/audio/rcar_sound.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
 
 /* Registers of a converter, two groups */
 #define SRC_CTRL(n)     (0x010 + (n) * 0x20)
@@ -306,11 +307,67 @@ static const Property rcar_sound_properties[] = {
     DEFINE_AUDIO_PROPERTIES(RCarSoundState, audio_be),
 };
 
+static int rcar_sound_post_load(void *opaque, int version_id)
+{
+    RCarSoundState *s = opaque;
+    int n;
+
+    for (n = 0; n < RCAR_SOUND_STREAMS; n++) {
+        RCarSoundStream *t = &s->stream[n];
+        RCarSoundStream loaded = *t;
+
+        if (t->head >= RCAR_SOUND_BUFFER || t->used > RCAR_SOUND_BUFFER) {
+            return -EINVAL;
+        }
+        if (t->running || t->used) {
+            /* This may open the host's output again, and forget the data */
+            rcar_sound_set_format(s, n);
+            t->head = loaded.head;
+            t->used = loaded.used;
+            t->wanted = loaded.wanted;
+            t->credit = loaded.credit;
+            rcar_sound_play(t);
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_rcar_sound_stream = {
+    .name = "rcar-sound-stream",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(running, RCarSoundStream),
+        VMSTATE_INT64(last_time, RCarSoundStream),
+        VMSTATE_INT64(wanted, RCarSoundStream),
+        VMSTATE_INT64(credit, RCarSoundStream),
+        VMSTATE_UINT32(head, RCarSoundStream),
+        VMSTATE_UINT32(used, RCarSoundStream),
+        VMSTATE_BUFFER(buffer, RCarSoundStream),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_rcar_sound = {
+    .name = "rcar-sound",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = rcar_sound_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, RCarSoundState, RCAR_SOUND_REGS_SIZE / 4),
+        VMSTATE_TIMER_PTR(timer, RCarSoundState),
+        VMSTATE_STRUCT_ARRAY(stream, RCarSoundState, RCAR_SOUND_STREAMS, 1,
+                             vmstate_rcar_sound_stream, RCarSoundStream),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_sound_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_sound_realize;
+    dc->vmsd = &vmstate_rcar_sound;
     dc->user_creatable = false;
     device_class_set_props(dc, rcar_sound_properties);
     RESETTABLE_CLASS(klass)->phases.hold = rcar_sound_reset_hold;

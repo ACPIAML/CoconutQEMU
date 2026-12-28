@@ -9,6 +9,7 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "hw/misc/rcar_mlb.h"
+#include "migration/vmstate.h"
 
 #define MLBC0       (0x000 / 4)
 #define   MLBC0_MLBLK   (1u << 7)       /* locked to the bus clock */
@@ -115,8 +116,21 @@ static void rcar_mlb_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 }
 
+static const VMStateDescription vmstate_rcar_mlb = {
+    .name = "rcar-mlb",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, RCarMLBState, RCAR_MLB_SIZE / 4),
+        VMSTATE_UINT32_2DARRAY(ctr, RCarMLBState, RCAR_MLB_CTR_ROWS, 4),
+        VMSTATE_UINT8_ARRAY(dbr, RCarMLBState, RCAR_MLB_DBR_SIZE),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_mlb_class_init(ObjectClass *klass, const void *data)
 {
+    DEVICE_CLASS(klass)->vmsd = &vmstate_rcar_mlb;
     DEVICE_CLASS(klass)->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_mlb_reset_hold;
 }

@@ -13,6 +13,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/rcar_cpuctl.h"
 #include "target/arm/arm-powerctl.h"
+#include "migration/vmstate.h"
 
 /* APMU */
 #define WUPCR       (0x10 / 4)      /* bit n: power up core n, self-clearing */
@@ -143,11 +144,27 @@ static const Property rcar_cpuctl_properties[] = {
     DEFINE_PROP_UINT32("num-cpus", RCarCPUCtlState, num_cpus, 1),
 };
 
+static const VMStateDescription vmstate_rcar_cpuctl = {
+    .name = "rcar-cpuctl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(apmu_regs, RCarCPUCtlState,
+                             RCAR_CPUCTL_APMU_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(rst_regs, RCarCPUCtlState,
+                             RCAR_CPUCTL_RST_SIZE / 4),
+        VMSTATE_UINT32(powered, RCarCPUCtlState),
+        VMSTATE_UINT32(started, RCarCPUCtlState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_cpuctl_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_cpuctl_realize;
+    dc->vmsd = &vmstate_rcar_cpuctl;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_cpuctl_reset_hold;
     device_class_set_props(dc, rcar_cpuctl_properties);

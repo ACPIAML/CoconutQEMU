@@ -14,6 +14,7 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "ide-internal.h"
+#include "migration/vmstate.h"
 
 /* The ATA registers can be reached at two addresses, one word for each */
 #define ATA_REGS        0x100
@@ -319,11 +320,58 @@ static void rcar_sata_init(Object *obj)
     qdev_init_gpio_in(DEVICE(obj), rcar_sata_set_intrq, 1);
 }
 
+static int rcar_sata_pre_save(void *opaque)
+{
+    RCarSATAState *s = opaque;
+
+    /* No transfer is active by now, but a command can wait for the start */
+    s->dma_waiting = s->dma_cb ? ide_bus_active_if(&s->bus)->dma_cmd : -1;
+    return 0;
+}
+
+static int rcar_sata_post_load(void *opaque, int version_id)
+{
+    RCarSATAState *s = opaque;
+
+    s->dma_cb = NULL;
+    if (s->dma_waiting != -1) {
+        IDEState *ide = ide_bus_active_if(&s->bus);
+
+        ide->dma_cmd = s->dma_waiting;
+        ide->io_buffer_index = 0;
+        ide->io_buffer_size = 0;
+        s->dma_cb = ide_dma_cb;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_rcar_sata = {
+    .name = "rcar-sata",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = rcar_sata_pre_save,
+    .post_load = rcar_sata_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_IDE_BUS(bus, RCarSATAState),
+        VMSTATE_IDE_DRIVES(bus.ifs, RCarSATAState),
+        VMSTATE_UINT32(dma_waiting, RCarSATAState),
+        VMSTATE_UINT32(desc_addr, RCarSATAState),
+        VMSTATE_UINT32(desc_count, RCarSATAState),
+        VMSTATE_BOOL(desc_last, RCarSATAState),
+        VMSTATE_BOOL(intrq, RCarSATAState),
+        VMSTATE_UINT32(status, RCarSATAState),
+        VMSTATE_UINT32(intstat, RCarSATAState),
+        VMSTATE_UINT32_ARRAY(regs, RCarSATAState, RCAR_SATA_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_sata_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_sata_realize;
+    dc->vmsd = &vmstate_rcar_sata;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_sata_reset_hold;
 }

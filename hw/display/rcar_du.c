@@ -15,6 +15,7 @@
 #include "hw/core/irq.h"
 #include "hw/display/rcar_du.h"
 #include "system/address-spaces.h"
+#include "migration/vmstate.h"
 
 #define NUM_PLANES  8
 #define MAX_WIDTH   4095
@@ -418,11 +419,46 @@ static void rcar_du_realize(DeviceState *dev, Error **errp)
     }
 }
 
+static int rcar_du_post_load(void *opaque, int version_id)
+{
+    RCarDUState *s = opaque;
+    int i;
+
+    for (i = 0; i < RCAR_DU_CHANNELS; i++) {
+        s->ch[i].redraw = true;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_rcar_du_channel = {
+    .name = "rcar-du-channel",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(vblank, RCarDUChannel),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_rcar_du = {
+    .name = "rcar-du",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = rcar_du_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, RCarDUState, RCAR_DU_SIZE / 4),
+        VMSTATE_STRUCT_ARRAY(ch, RCarDUState, RCAR_DU_CHANNELS, 1,
+                             vmstate_rcar_du_channel, RCarDUChannel),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_du_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_du_realize;
+    dc->vmsd = &vmstate_rcar_du;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_du_reset_hold;
 }

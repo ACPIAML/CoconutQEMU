@@ -17,6 +17,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/timer/rcar_tmu.h"
+#include "migration/vmstate.h"
 
 #define TSTR        0x04
 #define CH_BASE     0x08
@@ -231,11 +232,40 @@ static const Property rcar_tmu_properties[] = {
     DEFINE_PROP_UINT32("clock-frequency", RCarTMUState, freq, 10000000),
 };
 
+static const VMStateDescription vmstate_rcar_tmu_channel = {
+    .name = "rcar-tmu-channel",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PTIMER(timer, RCarTMUChannel),
+        VMSTATE_UINT32(tcor, RCarTMUChannel),
+        VMSTATE_UINT16(tcr, RCarTMUChannel),
+        VMSTATE_BOOL(running, RCarTMUChannel),
+        VMSTATE_UINT32(start_count, RCarTMUChannel),
+        VMSTATE_UINT32(start_freq, RCarTMUChannel),
+        VMSTATE_INT64(start_time, RCarTMUChannel),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_rcar_tmu = {
+    .name = "rcar-tmu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(tstr, RCarTMUState),
+        VMSTATE_STRUCT_ARRAY(ch, RCarTMUState, RCAR_TMU_CHANNELS, 1,
+                             vmstate_rcar_tmu_channel, RCarTMUChannel),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_tmu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_tmu_realize;
+    dc->vmsd = &vmstate_rcar_tmu;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_tmu_reset_hold;
     device_class_set_props(dc, rcar_tmu_properties);

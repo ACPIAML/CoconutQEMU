@@ -6,6 +6,9 @@
  * to the main CPU when it has something to say, and is then asked what over
  * the link.
  *
+ * The home button below the screen is wired to the sub-CPU instead. It is the
+ * Home key of the host's keyboard.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -18,8 +21,10 @@
 #include "hw/arm/volvo_ihu.h"
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
+#include "standard-headers/linux/input-event-codes.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#include "migration/vmstate.h"
 
 #define DISPLAY_WIDTH   768
 #define DISPLAY_HEIGHT  1024
@@ -62,6 +67,8 @@ struct IHUDisplayState {
     SysBusDevice parent_obj;
 
     qemu_irq ready;
+    qemu_irq home;
+    bool home_down;
     QemuInputHandlerState *input;
 
     bool powered;
@@ -220,6 +227,11 @@ static void ihu_display_input_event(DeviceState *dev, QemuConsole *src,
     } else if (evt->type == INPUT_EVENT_KIND_BTN &&
                evt->btn.button == INPUT_BUTTON_LEFT) {
         s->pointer.down = evt->btn.down;
+    } else if (evt->type == INPUT_EVENT_KIND_KEY &&
+               evt->key.key == KEY_HOME && evt->key.down != s->home_down &&
+               (s->powered || s->home_down)) {
+        s->home_down = evt->key.down;
+        qemu_set_irq(s->home, s->home_down);
     }
 }
 
@@ -246,7 +258,7 @@ static void ihu_display_input_sync(DeviceState *dev)
 
 static const QemuInputHandler ihu_display_input = {
     .name = "Volvo IHU touch screen",
-    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS | INPUT_EVENT_MASK_KEY,
     .event = ihu_display_input_event,
     .sync = ihu_display_input_sync,
 };
@@ -257,6 +269,7 @@ static void ihu_display_reset_hold(Object *obj, ResetType type)
 
     s->powered = false;
     s->started = false;
+    s->home_down = false;
     ihu_display_clear_touch(s);
     memset(s->settings, 0, sizeof(s->settings));
     stw_be_p(s->settings, MAX_BRIGHTNESS);
@@ -277,13 +290,67 @@ static void ihu_display_init(Object *obj)
 
     qdev_init_gpio_in_named(dev, ihu_display_set_power, "power", 1);
     qdev_init_gpio_out_named(dev, &IHU_DISPLAY(obj)->ready, "ready", 1);
+    qdev_init_gpio_out_named(dev, &IHU_DISPLAY(obj)->home, "home", 1);
 }
+
+static int ihu_display_post_load(void *opaque, int version_id)
+{
+    IHUDisplayState *s = opaque;
+
+    /* Whoever touched the screen then does not do so now */
+    if (s->pointer.down) {
+        s->pointer.down = false;
+        if (s->queue_used == TOUCH_QUEUE_LEN) {
+            s->queue_used--;
+        }
+        *ihu_display_queued(s, s->queue_used++) = s->pointer;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_ihu_touch = {
+    .name = "ihu-touch",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(x, TouchSample),
+        VMSTATE_UINT16(y, TouchSample),
+        VMSTATE_BOOL(down, TouchSample),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_ihu_display = {
+    .name = "ihu-display",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = ihu_display_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(powered, IHUDisplayState),
+        VMSTATE_BOOL(started, IHUDisplayState),
+        VMSTATE_BOOL(ready_level, IHUDisplayState),
+        VMSTATE_BUFFER(settings, IHUDisplayState),
+        VMSTATE_STRUCT(pointer, IHUDisplayState, 1, vmstate_ihu_touch,
+                       TouchSample),
+        VMSTATE_STRUCT_ARRAY(queue, IHUDisplayState, TOUCH_QUEUE_LEN, 1,
+                             vmstate_ihu_touch, TouchSample),
+        VMSTATE_INT32(queue_head, IHUDisplayState),
+        VMSTATE_INT32(queue_used, IHUDisplayState),
+        VMSTATE_STRUCT(reported, IHUDisplayState, 1, vmstate_ihu_touch,
+                       TouchSample),
+        VMSTATE_STRUCT(start, IHUDisplayState, 1, vmstate_ihu_touch,
+                       TouchSample),
+        VMSTATE_INT64(start_time, IHUDisplayState),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static void ihu_display_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = ihu_display_realize;
+    dc->vmsd = &vmstate_ihu_display;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = ihu_display_reset_hold;
 }
@@ -314,9 +381,23 @@ struct IHULVDS {
 };
 OBJECT_DECLARE_SIMPLE_TYPE(IHULVDS, CHARDEV_IHU_LVDS)
 
+static const VMStateDescription vmstate_ihu_lvds = {
+    .name = "ihu-lvds",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(head, IHULVDS),
+        VMSTATE_UINT8(head_len, IHULVDS),
+        VMSTATE_UINT8(data_len, IHULVDS),
+        VMSTATE_UINT8_2DARRAY(regs, IHULVDS, 128, 256),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 void volvo_ihu_lvds_connect(Chardev *chr, DeviceState *display)
 {
     CHARDEV_IHU_LVDS(chr)->display = IHU_DISPLAY(display);
+    vmstate_register_any(NULL, &vmstate_ihu_lvds, CHARDEV_IHU_LVDS(chr));
 }
 
 static void ihu_lvds_byte(IHULVDS *s, uint8_t ch)

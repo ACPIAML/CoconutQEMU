@@ -12,6 +12,7 @@
 #include "qemu/module.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/rcar_regbank.h"
+#include "migration/vmstate.h"
 
 static void rcar_regbank_log(RCarRegbankState *s, hwaddr addr, uint64_t value,
                              unsigned size, bool write)
@@ -145,11 +146,66 @@ static const Property rcar_regbank_properties[] = {
     DEFINE_PROP_UINT64("size", RCarRegbankState, size, 0x1000),
 };
 
+static int rcar_regbank_pre_save(void *opaque)
+{
+    RCarRegbankState *s = opaque;
+    GHashTableIter it;
+    gpointer addr, value;
+    uint32_t n = 0;
+
+    s->num_saved = g_hash_table_size(s->regs) * 2;
+    s->saved = g_new(uint32_t, s->num_saved);
+    g_hash_table_iter_init(&it, s->regs);
+    while (g_hash_table_iter_next(&it, &addr, &value)) {
+        s->saved[n++] = GPOINTER_TO_UINT(addr);
+        s->saved[n++] = GPOINTER_TO_UINT(value);
+    }
+    return 0;
+}
+
+static void rcar_regbank_post_save(void *opaque)
+{
+    RCarRegbankState *s = opaque;
+
+    g_clear_pointer(&s->saved, g_free);
+}
+
+static int rcar_regbank_post_load(void *opaque, int version_id)
+{
+    RCarRegbankState *s = opaque;
+    uint32_t n;
+
+    g_hash_table_remove_all(s->regs);
+    for (n = 0; n + 1 < s->num_saved; n += 2) {
+        g_hash_table_insert(s->regs, GUINT_TO_POINTER(s->saved[n]),
+                            GUINT_TO_POINTER(s->saved[n + 1]));
+    }
+    g_clear_pointer(&s->saved, g_free);
+    return 0;
+}
+
+static const VMStateDescription vmstate_rcar_regbank = {
+    .name = "rcar-regbank",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = rcar_regbank_pre_save,
+    .post_save = rcar_regbank_post_save,
+    .post_load = rcar_regbank_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(watch_done, RCarRegbankState),
+        VMSTATE_UINT32(num_saved, RCarRegbankState),
+        VMSTATE_VARRAY_UINT32_ALLOC(saved, RCarRegbankState, num_saved, 1,
+                                    vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_regbank_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_regbank_realize;
+    dc->vmsd = &vmstate_rcar_regbank;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_regbank_reset_hold;
     device_class_set_props(dc, rcar_regbank_properties);

@@ -10,6 +10,7 @@
 #include "qemu/module.h"
 #include "hw/core/irq.h"
 #include "hw/i2c/rcar_i2c.h"
+#include "migration/vmstate.h"
 
 #define ICMCR       (0x04 / 4)
 #define   ICMCR_MDBS    0x80
@@ -161,11 +162,24 @@ static void rcar_i2c_realize(DeviceState *dev, Error **errp)
     s->bus = i2c_init_bus(dev, "i2c");
 }
 
+static const VMStateDescription vmstate_rcar_i2c = {
+    .name = "rcar-i2c",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, RCarI2CState, 0x40 / 4),
+        VMSTATE_UINT8(rx, RCarI2CState),
+        VMSTATE_BOOL(active, RCarI2CState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_i2c_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_i2c_realize;
+    dc->vmsd = &vmstate_rcar_i2c;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_i2c_reset_hold;
 }

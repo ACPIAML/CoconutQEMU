@@ -19,6 +19,7 @@
 void volvo_ihu_lvds_connect(Chardev *chr, DeviceState *display);
 void volvo_ihu_subcpu_connect(Chardev *chr, qemu_irq display_power,
                               DeviceState *dsp);
+qemu_irq volvo_ihu_subcpu_home_button(Chardev *chr);
 
 /* Plays short sounds that the guest asks for by number */
 #define TYPE_IHU_DSP        "volvo-ihu-dsp"

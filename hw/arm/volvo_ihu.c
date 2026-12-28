@@ -19,6 +19,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/i2c/i2c.h"
+#include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -68,10 +69,24 @@ static uint8_t ihu_i2c_regs_recv(I2CSlave *i2c)
     return s->regs[s->index++];
 }
 
+static const VMStateDescription vmstate_ihu_i2c_regs = {
+    .name = "ihu-i2c-regs",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, IHUI2CRegsState),
+        VMSTATE_BUFFER(regs, IHUI2CRegsState),
+        VMSTATE_UINT8(index, IHUI2CRegsState),
+        VMSTATE_BOOL(have_index, IHUI2CRegsState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void ihu_i2c_regs_class_init(ObjectClass *klass, const void *data)
 {
     I2CSlaveClass *sc = I2C_SLAVE_CLASS(klass);
 
+    DEVICE_CLASS(klass)->vmsd = &vmstate_ihu_i2c_regs;
     sc->event = ihu_i2c_regs_event;
     sc->send = ihu_i2c_regs_send;
     sc->recv = ihu_i2c_regs_recv;
@@ -275,6 +290,8 @@ static void volvo_ihu_init(MachineState *machine)
         volvo_ihu_subcpu_connect(subcpu,
                                  qdev_get_gpio_in_named(display, "power", 0),
                                  dsp);
+        qdev_connect_gpio_out_named(display, "home", 0,
+                                    volvo_ihu_subcpu_home_button(subcpu));
     }
 
     /* Covers part of an on-chip RAM */

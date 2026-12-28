@@ -24,6 +24,7 @@ struct RCarSATAState {
     /* DMA */
     IDEDMA dma;
     BlockCompletionFunc *dma_cb;
+    uint32_t dma_waiting;       /* for saving: the command, or -1 */
     uint32_t desc_addr;         /* next descriptor */
     uint32_t desc_count;
     bool desc_last;

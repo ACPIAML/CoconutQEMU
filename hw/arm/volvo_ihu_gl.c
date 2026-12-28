@@ -32,9 +32,13 @@
 #include "accel/tcg/probe.h"
 #include "hw/arm/volvo_ihu.h"
 #include "exec/tlb-flags.h"
+#include "hw/core/boards.h"
 #include "hw/core/cpu.h"
+#include "migration/vmstate.h"
+#include "qapi/error.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
+#include "system/runstate.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpregs.h"
 #include "target/arm/internals.h"
@@ -44,6 +48,7 @@
 #define MAX_ARGS        10
 #define MAX_ATTRIBS     16
 #define MAX_UNITS       32
+#define MAX_LEVELS      14
 #define MAX_DIM         8192
 #define MAX_TRANSFER    (256 * 1024 * 1024)
 #define MAX_QUEUED      4096
@@ -87,12 +92,33 @@ typedef struct ImageLink {
     bool check;
 } ImageLink;
 
+/* What OpenGL ES does not tell about its objects, needed to save them */
+typedef struct TextureLevel {
+    uint32_t width, height, format, type;
+} TextureLevel;
+
+typedef struct Texture {
+    TextureLevel level[MAX_LEVELS];
+    bool mipmaps;           /* made from the first level */
+    bool unknown;           /* not possible to save */
+} Texture;
+
+typedef struct Program {
+    GHashTable *bindings;   /* attribute name -> index */
+    bool linked;
+    char *source[2];        /* when it was linked: vertex, fragment shader */
+} Program;
+
 /* Shared by contexts that share objects */
 typedef struct GLShare {
     int refs;
     GHashTable *indices;    /* buffer name -> GByteArray, used by CPU threads */
     GHashTable *links;      /* texture name -> ImageLink, render thread */
     bool has_images;
+    /* The names in use, render thread */
+    GHashTable *textures;   /* name -> Texture */
+    GHashTable *programs;   /* name -> Program, also for shaders */
+    GHashTable *buffers, *renderbuffers;
 } GLShare;
 
 typedef struct Attrib {
@@ -115,6 +141,8 @@ typedef struct GLContext {
     uint32_t texture[MAX_UNITS];
     uint32_t bound_array;
     uint32_t r_unpack_align, r_pack_align;
+    bool used;              /* was current */
+    GHashTable *framebuffers;
 } GLContext;
 
 typedef struct GuestThread {
@@ -392,8 +420,57 @@ static void share_unref(GLShare *share)
     if (qatomic_fetch_dec(&share->refs) == 1) {
         g_hash_table_destroy(share->indices);
         g_hash_table_destroy(share->links);
+        g_hash_table_destroy(share->textures);
+        g_hash_table_destroy(share->programs);
+        g_hash_table_destroy(share->buffers);
+        g_hash_table_destroy(share->renderbuffers);
         g_free(share);
     }
+}
+
+static void program_free(gpointer p)
+{
+    Program *program = p;
+
+    g_hash_table_destroy(program->bindings);
+    g_free(program->source[0]);
+    g_free(program->source[1]);
+    g_free(program);
+}
+
+/* A context without its host side. It shares its objects with the other one */
+static GLContext *new_context(GLContext *other)
+{
+    GLContext *ctx = g_new0(GLContext, 1);
+    GLShare *share;
+
+    ctx->refs = 1;
+    ctx->unpack_align = ctx->pack_align = 4;
+    ctx->r_unpack_align = ctx->r_pack_align = 4;
+    ctx->framebuffers = g_hash_table_new(NULL, NULL);
+    ctx->host = other ? other->host : EGL_NO_CONTEXT;
+    if (other) {
+        ctx->share = other->share;
+        qatomic_inc(&ctx->share->refs);
+        return ctx;
+    }
+    share = ctx->share = g_new0(GLShare, 1);
+    share->refs = 1;
+    share->indices = g_hash_table_new_full(NULL, NULL, NULL,
+                                           (GDestroyNotify)g_byte_array_unref);
+    share->links = g_hash_table_new_full(NULL, NULL, NULL, link_free);
+    share->textures = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    share->programs = g_hash_table_new_full(NULL, NULL, NULL, program_free);
+    share->buffers = g_hash_table_new(NULL, NULL);
+    share->renderbuffers = g_hash_table_new(NULL, NULL);
+    return ctx;
+}
+
+static void context_free(GLContext *ctx)
+{
+    share_unref(ctx->share);
+    g_hash_table_destroy(ctx->framebuffers);
+    g_free(ctx);
 }
 
 static void render_context_unref(GLContext *ctx)
@@ -406,8 +483,7 @@ static void render_context_unref(GLContext *ctx)
             gl.surf = NULL;
         }
         eglDestroyContext(gl.display, ctx->host);
-        share_unref(ctx->share);
-        g_free(ctx);
+        context_free(ctx);
     }
 }
 
@@ -613,6 +689,7 @@ static bool render_make_current(Call *c)
         gl.surf = NULL;
         return false;
     }
+    c->ctx->used = true;
     gl.ctx = c->ctx;
     gl.surf = c->surf;
     return true;
@@ -936,8 +1013,6 @@ static float arg_float(uint32_t bits)
     static void x_##name(Call *c) { c->ret = name(__VA_ARGS__); }
 
 SIMPLE(glAttachShader, A(0), A(1))
-SIMPLE(glBindAttribLocation, A(0), A(1), c->blob)
-SIMPLE(glBindRenderbuffer, A(0), A(1))
 SIMPLE(glBlendColor, F(0), F(1), F(2), F(3))
 SIMPLE(glBlendEquation, A(0))
 SIMPLE(glBlendEquationSeparate, A(0), A(1))
@@ -950,16 +1025,11 @@ SIMPLE(glClearColor, F(0), F(1), F(2), F(3))
 SIMPLE(glClearDepthf, F(0))
 SIMPLE(glClearStencil, A(0))
 SIMPLE(glColorMask, A(0), A(1), A(2), A(3))
-SIMPLE(glCompressedTexImage2D, A(0), A(1), A(2), A(3), A(4), A(5), A(6),
-       c->blob)
 SIMPLE(glCompressedTexSubImage2D, A(0), A(1), A(2), A(3), A(4), A(5), A(6),
        A(7), c->blob)
-SIMPLE(glCopyTexImage2D, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7))
 SIMPLE(glCopyTexSubImage2D, A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7))
 SIMPLE(glCullFace, A(0))
-SIMPLE(glDeleteFramebuffers, A(0), c->blob)
 SIMPLE(glDeleteProgram, A(0))
-SIMPLE(glDeleteRenderbuffers, A(0), c->blob)
 SIMPLE(glDeleteShader, A(0))
 SIMPLE(glDepthFunc, A(0))
 SIMPLE(glDepthMask, A(0))
@@ -971,11 +1041,6 @@ SIMPLE(glEnable, A(0))
 SIMPLE(glEnableVertexAttribArray, A(0))
 SIMPLE(glFramebufferRenderbuffer, A(0), A(1), A(2), A(3))
 SIMPLE(glFrontFace, A(0))
-SIMPLE(glGenBuffers, A(0), c->blob)
-SIMPLE(glGenFramebuffers, A(0), c->blob)
-SIMPLE(glGenRenderbuffers, A(0), c->blob)
-SIMPLE(glGenTextures, A(0), c->blob)
-SIMPLE(glGenerateMipmap, A(0))
 SIMPLE(glGetBufferParameteriv, A(0), A(1), c->blob)
 SIMPLE(glGetFloatv, A(0), c->blob)
 SIMPLE(glGetIntegerv, A(0), c->blob)
@@ -1020,8 +1085,6 @@ SIMPLE(glVertexAttribPointer, A(0), A(1), A(2), A(3), A(4),
 SIMPLE(glViewport, A(0), A(1), A(2), A(3))
 
 RESULT(glCheckFramebufferStatus, A(0))
-RESULT(glCreateProgram)
-RESULT(glCreateShader, A(0))
 RESULT(glGetAttribLocation, A(0), c->blob)
 RESULT(glGetUniformLocation, A(0), c->blob)
 RESULT(glIsBuffer, A(0))
@@ -1032,11 +1095,228 @@ RESULT(glIsRenderbuffer, A(0))
 RESULT(glIsShader, A(0))
 RESULT(glIsTexture, A(0))
 
+/* Notes for saving. See volvo_ihu_gl_state.c.inc */
+
+static bool pixel_type_known(uint32_t format, uint32_t type)
+{
+    switch (format) {
+    case GL_ALPHA:
+    case GL_LUMINANCE:
+    case GL_LUMINANCE_ALPHA:
+    case GL_BGRA_EXT:
+        return type == GL_UNSIGNED_BYTE;
+    case GL_RGB:
+        return type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_SHORT_5_6_5;
+    case GL_RGBA:
+        return type == GL_UNSIGNED_BYTE || type == GL_UNSIGNED_SHORT_4_4_4_4 ||
+               type == GL_UNSIGNED_SHORT_5_5_5_1;
+    default:
+        return false;
+    }
+}
+
+static char *shader_source(GLuint shader)
+{
+    GLint size = 0;
+    char *text;
+
+    glGetShaderiv(shader, GL_SHADER_SOURCE_LENGTH, &size);
+    text = g_malloc0(size + 1);
+    if (size) {
+        glGetShaderSource(shader, size, NULL, text);
+    }
+    return text;
+}
+
+static GLint shader_value(GLuint shader, GLenum name)
+{
+    GLint value = 0;
+
+    glGetShaderiv(shader, name, &value);
+    return value;
+}
+
+static Texture *texture_info(GLShare *share, uint32_t name)
+{
+    Texture *t = g_hash_table_lookup(share->textures, GUINT_TO_POINTER(name));
+
+    if (!t) {
+        t = g_new0(Texture, 1);
+        g_hash_table_insert(share->textures, GUINT_TO_POINTER(name), t);
+    }
+    return t;
+}
+
+static Program *program_info(GLShare *share, uint32_t name)
+{
+    Program *p = g_hash_table_lookup(share->programs, GUINT_TO_POINTER(name));
+
+    if (!p) {
+        p = g_new0(Program, 1);
+        p->bindings = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+                                            NULL);
+        g_hash_table_insert(share->programs, GUINT_TO_POINTER(name), p);
+    }
+    return p;
+}
+
+/* The bound texture gets an image */
+static void note_level(Call *c, uint32_t target, uint32_t level,
+                       uint32_t format, uint32_t type, uint32_t width,
+                       uint32_t height)
+{
+    uint32_t name = c->ctx->texture[c->ctx->unit];
+    Texture *t;
+
+    if (!name && target == GL_TEXTURE_2D) {
+        return;
+    }
+    t = texture_info(c->ctx->share, name);
+    if (target != GL_TEXTURE_2D || level >= MAX_LEVELS ||
+        width > MAX_DIM || height > MAX_DIM ||
+        !pixel_type_known(format, type)) {
+        t->unknown = true;
+        return;
+    }
+    if (!level) {
+        t->mipmaps = false;
+    }
+    t->level[level] = (TextureLevel) { width, height, format, type };
+}
+
+static void note_names(GHashTable *table, Call *c, bool add)
+{
+    uint32_t *name = c->blob;
+    uint32_t i;
+
+    for (i = 0; i < A(0); i++) {
+        if (add && name[i]) {
+            g_hash_table_add(table, GUINT_TO_POINTER(name[i]));
+        } else {
+            g_hash_table_remove(table, GUINT_TO_POINTER(name[i]));
+        }
+    }
+}
+
+static void x_glGenBuffers(Call *c)
+{
+    glGenBuffers(A(0), c->blob);
+    note_names(c->ctx->share->buffers, c, true);
+}
+
+static void x_glGenFramebuffers(Call *c)
+{
+    glGenFramebuffers(A(0), c->blob);
+    note_names(c->ctx->framebuffers, c, true);
+}
+
+static void x_glDeleteFramebuffers(Call *c)
+{
+    uint32_t *name = c->blob;
+    uint32_t i;
+
+    glDeleteFramebuffers(A(0), name);
+    note_names(c->ctx->framebuffers, c, false);
+    for (i = 0; i < A(0); i++) {
+        if (c->ctx->framebuffer == name[i]) {
+            c->ctx->framebuffer = 0;
+        }
+    }
+}
+
+static void x_glGenRenderbuffers(Call *c)
+{
+    glGenRenderbuffers(A(0), c->blob);
+    note_names(c->ctx->share->renderbuffers, c, true);
+}
+
+static void x_glDeleteRenderbuffers(Call *c)
+{
+    glDeleteRenderbuffers(A(0), c->blob);
+    note_names(c->ctx->share->renderbuffers, c, false);
+}
+
+static void x_glBindRenderbuffer(Call *c)
+{
+    glBindRenderbuffer(A(0), A(1));
+    if (A(1)) {
+        g_hash_table_add(c->ctx->share->renderbuffers, GUINT_TO_POINTER(A(1)));
+    }
+}
+
+static void x_glGenTextures(Call *c)
+{
+    uint32_t *name = c->blob;
+    uint32_t i;
+
+    glGenTextures(A(0), name);
+    for (i = 0; i < A(0); i++) {
+        if (name[i]) {
+            texture_info(c->ctx->share, name[i]);
+        }
+    }
+}
+
+static void x_glCreateProgram(Call *c)
+{
+    c->ret = glCreateProgram();
+    /* The name may have been used before */
+    g_hash_table_remove(c->ctx->share->programs, GUINT_TO_POINTER(c->ret));
+    if (c->ret) {
+        program_info(c->ctx->share, c->ret);
+    }
+}
+
+static void x_glCreateShader(Call *c)
+{
+    c->ret = glCreateShader(A(0));
+    g_hash_table_remove(c->ctx->share->programs, GUINT_TO_POINTER(c->ret));
+    if (c->ret) {
+        program_info(c->ctx->share, c->ret);
+    }
+}
+
+static void x_glBindAttribLocation(Call *c)
+{
+    glBindAttribLocation(A(0), A(1), c->blob);
+    if (glIsProgram(A(0))) {
+        g_hash_table_replace(program_info(c->ctx->share, A(0))->bindings,
+                             g_strdup(c->blob), GUINT_TO_POINTER(A(1)));
+    }
+}
+
+static void x_glGenerateMipmap(Call *c)
+{
+    uint32_t name = c->ctx->texture[c->ctx->unit];
+
+    glGenerateMipmap(A(0));
+    if (A(0) == GL_TEXTURE_2D && name) {
+        Texture *t = texture_info(c->ctx->share, name);
+
+        memset(&t->level[1], 0, sizeof(t->level) - sizeof(t->level[0]));
+        t->mipmaps = true;
+    }
+}
+
+static void x_glCompressedTexImage2D(Call *c)
+{
+    glCompressedTexImage2D(A(0), A(1), A(2), A(3), A(4), A(5), A(6), c->blob);
+    /* It is saved without the compression */
+    note_level(c, A(0), A(1), GL_RGBA, GL_UNSIGNED_BYTE, A(3), A(4));
+}
+
+static void x_glCopyTexImage2D(Call *c)
+{
+    glCopyTexImage2D(A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7));
+    note_level(c, A(0), A(1), A(2), GL_UNSIGNED_BYTE, A(5), A(6));
+}
+
 static void x_glTexImage2D(Call *c)
 {
     g_hash_table_remove(c->ctx->share->links,
                         GUINT_TO_POINTER(c->ctx->texture[c->ctx->unit]));
     glTexImage2D(A(0), A(1), A(2), A(3), A(4), A(5), A(6), A(7), c->blob);
+    note_level(c, A(0), A(1), A(6), A(7), A(3), A(4));
 }
 
 static void x_glGetError(Call *c)
@@ -1069,6 +1349,9 @@ static void x_glBindTexture(Call *c)
                                               GUINT_TO_POINTER(A(1)));
 
         c->ctx->texture[c->ctx->unit] = A(1);
+        if (A(1)) {
+            texture_info(c->ctx->share, A(1));
+        }
         if (link) {
             link->check = true;
         }
@@ -1084,6 +1367,8 @@ static void x_glDeleteTextures(Call *c)
     glDeleteTextures(A(0), name);
     for (i = 0; i < A(0); i++) {
         g_hash_table_remove(c->ctx->share->links, GUINT_TO_POINTER(name[i]));
+        g_hash_table_remove(c->ctx->share->textures,
+                            GUINT_TO_POINTER(name[i]));
         for (unit = 0; unit < MAX_UNITS; unit++) {
             if (c->ctx->texture[unit] == name[i]) {
                 c->ctx->texture[unit] = 0;
@@ -1096,6 +1381,9 @@ static void x_glBindFramebuffer(Call *c)
 {
     glBindFramebuffer(A(0), A(1));
     c->ctx->framebuffer = A(1);
+    if (A(1)) {
+        g_hash_table_add(c->ctx->framebuffers, GUINT_TO_POINTER(A(1)));
+    }
 }
 
 static void x_glFramebufferTexture2D(Call *c)
@@ -1110,6 +1398,9 @@ static void x_glFramebufferTexture2D(Call *c)
 static void x_glBindBuffer(Call *c)
 {
     glBindBuffer(A(0), A(1));
+    if (A(1)) {
+        g_hash_table_add(c->ctx->share->buffers, GUINT_TO_POINTER(A(1)));
+    }
     if (A(0) == GL_ARRAY_BUFFER) {
         c->ctx->bound_array = A(1);
     }
@@ -1121,6 +1412,7 @@ static void x_glDeleteBuffers(Call *c)
     uint32_t i;
 
     glDeleteBuffers(A(0), name);
+    note_names(c->ctx->share->buffers, c, false);
     for (i = 0; i < A(0); i++) {
         if (c->ctx->bound_array == name[i]) {
             c->ctx->bound_array = 0;
@@ -1152,6 +1444,21 @@ static void x_glCompileShader(Call *c)
     compile_shader(A(0));
 }
 
+/* The shaders can be changed or deleted afterwards */
+static void note_sources(Program *p, GLuint program)
+{
+    GLuint shader[2];
+    GLsizei n = 0, i;
+
+    glGetAttachedShaders(program, ARRAY_SIZE(shader), &n, shader);
+    for (i = 0; i < n; i++) {
+        int k = shader_value(shader[i], GL_SHADER_TYPE) == GL_FRAGMENT_SHADER;
+
+        g_free(p->source[k]);
+        p->source[k] = shader_source(shader[i]);
+    }
+}
+
 static void x_glLinkProgram(Call *c)
 {
     GLint ok = 0;
@@ -1163,7 +1470,10 @@ static void x_glLinkProgram(Call *c)
         glGetProgramInfoLog(A(0), sizeof(log), NULL, log);
         qemu_log_mask(LOG_UNIMP, "ihu-gl: program %u does not link: %s\n",
                       A(0), log);
+    } else {
+        note_sources(program_info(c->ctx->share, A(0)), A(0));
     }
+    program_info(c->ctx->share, A(0))->linked = ok;
 }
 
 static void x_glGetShaderInfoLog(Call *c)
@@ -2029,27 +2339,11 @@ static void p_eglGetConfigAttrib(CPUARMState *env, GuestThread *t, Call *c)
 static void p_eglCreateContext(CPUARMState *env, GuestThread *t, Call *c)
 {
     GLContext *other = find_handle(gl.contexts, A(2));
-    GLContext *ctx = g_new0(GLContext, 1);
+    GLContext *ctx = new_context(other);
 
-    ctx->refs = 1;
-    ctx->unpack_align = ctx->pack_align = 4;
-    ctx->r_unpack_align = ctx->r_pack_align = 4;
-    ctx->host = other ? other->host : EGL_NO_CONTEXT;
-    if (other) {
-        ctx->share = other->share;
-        qatomic_inc(&ctx->share->refs);
-    } else {
-        ctx->share = g_new0(GLShare, 1);
-        ctx->share->refs = 1;
-        ctx->share->indices =
-            g_hash_table_new_full(NULL, NULL, NULL,
-                                  (GDestroyNotify)g_byte_array_unref);
-        ctx->share->links = g_hash_table_new_full(NULL, NULL, NULL, link_free);
-    }
     run_there(x_create_context, NULL, ctx);
     if (ctx->host == EGL_NO_CONTEXT) {
-        share_unref(ctx->share);
-        g_free(ctx);
+        context_free(ctx);
         egl_error(t, c, EGL_BAD(ALLOC));
         return;
     }
@@ -2988,6 +3282,22 @@ static uint32_t export_directory(const Image *im, const char *name)
     return 0;
 }
 
+static void forget_functions(void)
+{
+    if (gl.functions) {
+        g_hash_table_destroy(gl.functions);
+        g_ptr_array_free(gl.unknown, true);
+        gl.functions = NULL;
+        gl.unknown = NULL;
+    }
+}
+
+static void new_functions(void)
+{
+    gl.functions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    gl.unknown = g_ptr_array_new_with_free_func(g_free);
+}
+
 /* Hook the libraries if Windows CE is in memory. Called with the BQL held. */
 bool volvo_ihu_gl_hook(hwaddr ram, uint64_t size)
 {
@@ -3011,12 +3321,8 @@ bool volvo_ihu_gl_hook(hwaddr ram, uint64_t size)
         return false;
     }
     /* A reset loads the image again, and with it the original functions */
-    if (gl.functions) {
-        g_hash_table_destroy(gl.functions);
-        g_ptr_array_free(gl.unknown, true);
-    }
-    gl.functions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-    gl.unknown = g_ptr_array_new_with_free_func(g_free);
+    forget_functions();
+    new_functions();
 
     egl_exports = list_exports(&egl, export_directory(&im, "libimgegl.dll"));
     gles_exports = list_exports(&gles, export_directory(&im, "libglesv2.dll"));
@@ -3046,6 +3352,8 @@ void volvo_ihu_gl_add_cpu(ARMCPU *cpu)
     define_one_arm_cp_reg(cpu, &ihu_gl_reginfo);
 }
 
+#include "volvo_ihu_gl_state.c.inc"
+
 void volvo_ihu_gl_init(void)
 {
     bool started = false;
@@ -3072,4 +3380,5 @@ void volvo_ihu_gl_init(void)
         warn_report("ihu-gl: no OpenGL ES 3 on the host, the guest "
                     "cannot draw");
     }
+    gl_state_init();
 }

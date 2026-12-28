@@ -15,6 +15,7 @@
 #include "qemu/timer.h"
 #include "chardev/char.h"
 #include "hw/arm/volvo_ihu.h"
+#include "migration/vmstate.h"
 
 /* H4 packet types */
 #define H4_COMMAND  0x01
@@ -287,18 +288,34 @@ static int ihu_bt_write(Chardev *chr, const uint8_t *buf, int len)
     return len;
 }
 
+static const VMStateDescription vmstate_ihu_bluetooth = {
+    .name = "ihu-bluetooth",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(buf, IHUBluetooth),
+        VMSTATE_UINT32(pos, IHUBluetooth),
+        VMSTATE_FIFO8(out, IHUBluetooth),
+        VMSTATE_TIMER_PTR(timer, IHUBluetooth),
+        VMSTATE_BUFFER_UNSAFE(name, IHUBluetooth, 0, HCI_NAME_LEN),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void ihu_bt_init(Object *obj)
 {
     IHUBluetooth *s = CHARDEV_IHU_BLUETOOTH(obj);
 
     fifo8_create(&s->out, 4096);
     s->timer = timer_new_us(QEMU_CLOCK_VIRTUAL, ihu_bt_drain, s);
+    vmstate_register_any(NULL, &vmstate_ihu_bluetooth, s);
 }
 
 static void ihu_bt_finalize(Object *obj)
 {
     IHUBluetooth *s = CHARDEV_IHU_BLUETOOTH(obj);
 
+    vmstate_unregister(NULL, &vmstate_ihu_bluetooth, s);
     timer_free(s->timer);
     fifo8_destroy(&s->out);
 }

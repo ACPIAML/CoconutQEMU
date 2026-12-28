@@ -22,6 +22,7 @@
 #include "accel/tcg/probe.h"
 #include "chardev/char-fe.h"
 #include "hw/arm/volvo_ihu.h"
+#include "migration/vmstate.h"
 #include "system/reset.h"
 #include "target/arm/cpu.h"
 #include "target/arm/internals.h"
@@ -30,15 +31,20 @@
 #define FIFO_SIZE       (64 * 1024)
 #define MAX_COPY        4096
 
-static struct {
+enum { BOOT_IDLE, BOOT_COPYING, BOOT_DONE };
+
+typedef struct IHUAgent {
     char *chardev, *file;
     CharFrontend chr;
     char *program;
-    size_t program_size, program_pos;
-    enum { BOOT_IDLE, BOOT_COPYING, BOOT_DONE } boot;
+    size_t program_size;
+    uint32_t program_pos;
+    uint32_t boot;
     uint8_t fifo[FIFO_SIZE];
     uint32_t head, used;
-} agent;
+} IHUAgent;
+
+static IHUAgent agent;
 
 /* The table of addresses that follows the code */
 static const char * const functions[] = {
@@ -111,7 +117,8 @@ void volvo_ihu_agent_trap(CPUARMState *env, unsigned op)
     case IHU_AGENT_BOOT_READ:
         agent_check(env, va, len);
         bql_lock();
-        len = MIN(len, agent.program_size - agent.program_pos);
+        len = MIN(len, agent.program_size - MIN(agent.program_pos,
+                                                agent.program_size));
         memcpy(buf, agent.program + agent.program_pos, len);
         agent.program_pos += len;
         bql_unlock();
@@ -202,6 +209,20 @@ static void agent_reset(void *opaque)
     qemu_chr_fe_accept_input(&agent.chr);
 }
 
+static const VMStateDescription vmstate_ihu_agent = {
+    .name = "ihu-agent",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(program_pos, IHUAgent),
+        VMSTATE_UINT32(boot, IHUAgent),
+        VMSTATE_BUFFER(fifo, IHUAgent),
+        VMSTATE_UINT32(head, IHUAgent),
+        VMSTATE_UINT32(used, IHUAgent),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static char *agent_get_chardev(Object *obj, Error **errp)
 {
     return g_strdup(agent.chardev);
@@ -241,6 +262,8 @@ void volvo_ihu_agent_init(void)
     g_autoptr(GError) error = NULL;
     Chardev *chr;
 
+    /* Always, for snapshots to fit whether there is a program or not */
+    vmstate_register_any(NULL, &vmstate_ihu_agent, &agent);
     if (!agent.chardev && !agent.file) {
         return;
     }

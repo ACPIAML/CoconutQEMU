@@ -16,6 +16,7 @@
 #include "hw/core/irq.h"
 #include "hw/display/rcar_2dg.h"
 #include "system/address-spaces.h"
+#include "migration/vmstate.h"
 
 #define SCLR        (0x00 / 4)
 #define   SCLR_SRES     (1u << 31)
@@ -194,11 +195,34 @@ static void rcar_2dg_realize(DeviceState *dev, Error **errp)
     s->bh = qemu_bh_new_guarded(rcar_2dg_run, s, &dev->mem_reentrancy_guard);
 }
 
+static int rcar_2dg_post_load(void *opaque, int version_id)
+{
+    RCar2DGState *s = opaque;
+
+    /* The bottom half has still to run */
+    if (s->regs[SCLR] & SCLR_RS) {
+        qemu_bh_schedule(s->bh);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_rcar_2dg = {
+    .name = "rcar-2dg",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = rcar_2dg_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, RCar2DGState, RCAR_2DG_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_2dg_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_2dg_realize;
+    dc->vmsd = &vmstate_rcar_2dg;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_2dg_reset_hold;
 }

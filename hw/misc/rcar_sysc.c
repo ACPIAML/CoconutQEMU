@@ -11,6 +11,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/misc/rcar_sysc.h"
+#include "migration/vmstate.h"
 
 #define SYSCSR      0x00
 #define   SYSCSR_READY  0x3     /* accepts power-on and power-off requests */
@@ -145,8 +146,22 @@ static void rcar_sysc_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 }
 
+static const VMStateDescription vmstate_rcar_sysc = {
+    .name = "rcar-sysc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(isr, RCarSYSCState),
+        VMSTATE_UINT32(ier, RCarSYSCState),
+        VMSTATE_UINT32(imr, RCarSYSCState),
+        VMSTATE_UINT32(powered, RCarSYSCState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_sysc_class_init(ObjectClass *klass, const void *data)
 {
+    DEVICE_CLASS(klass)->vmsd = &vmstate_rcar_sysc;
     DEVICE_CLASS(klass)->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_sysc_reset_hold;
 }

@@ -16,6 +16,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/sysbus.h"
 #include "system/runstate.h"
+#include "migration/vmstate.h"
 
 static void ihu_chr_reply(Chardev *chr, const uint8_t *buf, int len)
 {
@@ -78,7 +79,7 @@ typedef struct SubCPUMessage {
 struct IHUSubCPU {
     Chardev parent;
 
-    SubCPUState state;
+    uint32_t state;     /* SubCPUState */
     uint8_t buf[256];
     uint8_t len;
     uint8_t pos;
@@ -94,6 +95,37 @@ struct IHUSubCPU {
 };
 OBJECT_DECLARE_SIMPLE_TYPE(IHUSubCPU, CHARDEV_IHU_SUBCPU)
 
+static const VMStateDescription vmstate_ihu_subcpu_message = {
+    .name = "ihu-subcpu-message",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(len, SubCPUMessage),
+        VMSTATE_BUFFER(payload, SubCPUMessage),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_ihu_subcpu = {
+    .name = "ihu-subcpu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(state, IHUSubCPU),
+        VMSTATE_BUFFER(buf, IHUSubCPU),
+        VMSTATE_UINT8(len, IHUSubCPU),
+        VMSTATE_UINT8(pos, IHUSubCPU),
+        VMSTATE_STRUCT_ARRAY(queue, IHUSubCPU, SUBCPU_QUEUE_LEN, 1,
+                             vmstate_ihu_subcpu_message, SubCPUMessage),
+        VMSTATE_UINT8(queue_head, IHUSubCPU),
+        VMSTATE_UINT8(queue_used, IHUSubCPU),
+        VMSTATE_UINT16(call_seq, IHUSubCPU),
+        VMSTATE_TIMER_PTR(power_off, IHUSubCPU),
+        VMSTATE_BOOL(switching_off, IHUSubCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void ihu_subcpu_powerdown(Notifier *notifier, void *data);
 static void ihu_subcpu_power_off(void *opaque);
 
@@ -107,6 +139,7 @@ void volvo_ihu_subcpu_connect(Chardev *chr, qemu_irq display_power,
     s->power_off = timer_new_ms(QEMU_CLOCK_VIRTUAL, ihu_subcpu_power_off, s);
     s->powerdown.notify = ihu_subcpu_powerdown;
     qemu_register_powerdown_notifier(&s->powerdown);
+    vmstate_register_any(NULL, &vmstate_ihu_subcpu, s);
 }
 
 /* Requests with a fixed answer: a parked car, switched on, with a driver */
@@ -180,6 +213,26 @@ static void ihu_subcpu_queue_pop(IHUSubCPU *s)
 {
     s->queue_head = (s->queue_head + 1) % SUBCPU_QUEUE_LEN;
     s->queue_used--;
+}
+
+/* The guest learns which button is pressed, and 0 when none is any more */
+#define SUBCPU_CMD_BUTTON   0x01
+#define BUTTON_PRESSED      0x81
+#define BUTTON_HOME         0x5a
+
+static void ihu_subcpu_home_button(void *opaque, int n, int level)
+{
+    IHUSubCPU *s = opaque;
+
+    ihu_subcpu_queue(s, SUBCPU_CMD_BUTTON, BUTTON_PRESSED,
+                     (const uint8_t[]) { level ? BUTTON_HOME : 0 }, 1);
+    ihu_subcpu_kick(s);
+}
+
+qemu_irq volvo_ihu_subcpu_home_button(Chardev *chr)
+{
+    return qemu_allocate_irq(ihu_subcpu_home_button, CHARDEV_IHU_SUBCPU(chr),
+                             0);
 }
 
 /*
@@ -516,8 +569,22 @@ static void ihu_fpga_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 }
 
+static const VMStateDescription vmstate_ihu_fpga = {
+    .name = "ihu-fpga",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(mem, IHUFPGAState),
+        VMSTATE_BUFFER(spi_regs, IHUFPGAState),
+        VMSTATE_UINT8(spi_rx, IHUFPGAState),
+        VMSTATE_BOOL(spi_ready, IHUFPGAState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void ihu_fpga_class_init(ObjectClass *klass, const void *data)
 {
+    DEVICE_CLASS(klass)->vmsd = &vmstate_ihu_fpga;
     DEVICE_CLASS(klass)->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = ihu_fpga_reset_hold;
 }
@@ -598,8 +665,19 @@ static void ihu_sh_mailbox_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 }
 
+static const VMStateDescription vmstate_ihu_sh_mailbox = {
+    .name = "ihu-sh-mailbox",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(mem, IHUSHMailboxState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void ihu_sh_mailbox_class_init(ObjectClass *klass, const void *data)
 {
+    DEVICE_CLASS(klass)->vmsd = &vmstate_ihu_sh_mailbox;
     DEVICE_CLASS(klass)->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = ihu_sh_mailbox_reset_hold;
 }

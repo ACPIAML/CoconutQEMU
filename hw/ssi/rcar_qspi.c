@@ -12,6 +12,7 @@
 #include "qemu/module.h"
 #include "hw/core/irq.h"
 #include "hw/ssi/rcar_qspi.h"
+#include "migration/vmstate.h"
 
 #define SPCR        0x00
 #define   SPCR_SPRIE    0x80
@@ -210,11 +211,26 @@ static void rcar_qspi_realize(DeviceState *dev, Error **errp)
     fifo8_create(&s->rx, RX_FIFO_SIZE);
 }
 
+static const VMStateDescription vmstate_rcar_qspi = {
+    .name = "rcar-qspi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(regs, RCarQSPIState),
+        VMSTATE_FIFO8(rx, RCarQSPIState),
+        VMSTATE_UINT8(seq, RCarQSPIState),
+        VMSTATE_UINT32(count, RCarQSPIState),
+        VMSTATE_BOOL(done, RCarQSPIState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_qspi_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_qspi_realize;
+    dc->vmsd = &vmstate_rcar_qspi;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_qspi_reset_hold;
 }

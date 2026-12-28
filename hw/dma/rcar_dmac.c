@@ -14,6 +14,7 @@
 #include "hw/dma/rcar_dmac.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include "migration/vmstate.h"
 
 #define DMAISTA     0x20
 #define DMASEC      0x30
@@ -539,11 +540,28 @@ static const Property rcar_dmac_properties[] = {
     DEFINE_PROP_BOOL("descriptors", RCarDMACState, descriptors, false),
 };
 
+static const VMStateDescription vmstate_rcar_dmac = {
+    .name = "rcar-dmac",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dmaor, RCarDMACState),
+        VMSTATE_UINT32(secure, RCarDMACState),
+        VMSTATE_UINT32_2DARRAY(ch, RCarDMACState, RCAR_DMAC_CHANNELS, 0x80 / 4),
+        VMSTATE_UINT32_ARRAY(desc, RCarDMACState, RCAR_DMAC_DESC_SIZE / 4),
+        VMSTATE_BOOL_ARRAY(request, RCarDMACState, RCAR_DMAC_REQUESTS),
+        VMSTATE_BOOL_ARRAY(exhausted, RCarDMACState, RCAR_DMAC_CHANNELS),
+        VMSTATE_BOOL_ARRAY(in_bytes, RCarDMACState, RCAR_DMAC_CHANNELS),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_dmac_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_dmac_realize;
+    dc->vmsd = &vmstate_rcar_dmac;
     device_class_set_props(dc, rcar_dmac_properties);
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_dmac_reset_hold;

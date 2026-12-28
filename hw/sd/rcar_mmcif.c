@@ -16,6 +16,7 @@
 #include "qemu/module.h"
 #include "hw/core/irq.h"
 #include "hw/sd/rcar_mmcif.h"
+#include "migration/vmstate.h"
 
 #define CE_CMD_SET      (0x00 / 4)
 #define   CMD_RTYP_48       (1u << 22)
@@ -301,11 +302,27 @@ static void rcar_mmcif_realize(DeviceState *dev, Error **errp)
     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, dev, "sd-bus");
 }
 
+static const VMStateDescription vmstate_rcar_mmcif = {
+    .name = "rcar-mmcif",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, RCarMMCIFState, 0x80 / 4),
+        VMSTATE_BUFFER(buf, RCarMMCIFState),
+        VMSTATE_UINT32(len, RCarMMCIFState),
+        VMSTATE_UINT32(pos, RCarMMCIFState),
+        VMSTATE_UINT32(blocks, RCarMMCIFState),
+        VMSTATE_BOOL(write, RCarMMCIFState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_mmcif_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_mmcif_realize;
+    dc->vmsd = &vmstate_rcar_mmcif;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_mmcif_reset_hold;
 }

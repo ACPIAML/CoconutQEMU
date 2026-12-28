@@ -12,6 +12,7 @@
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "migration/vmstate.h"
 
 #define SCSCR       0x08
 #define   SCSCR_TDRQE   0x8000  /* SCIFA and SCIFB only */
@@ -173,11 +174,23 @@ static const Property rcar_scif_properties[] = {
     DEFINE_PROP_UINT8("kind", RCarSCIFState, kind, RCAR_SCIF_SCIF),
 };
 
+static const VMStateDescription vmstate_rcar_scif = {
+    .name = "rcar-scif",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_ARRAY(regs, RCarSCIFState, 0x100 / 2),
+        VMSTATE_FIFO8(rx, RCarSCIFState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void rcar_scif_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = rcar_scif_realize;
+    dc->vmsd = &vmstate_rcar_scif;
     dc->user_creatable = false;
     RESETTABLE_CLASS(klass)->phases.hold = rcar_scif_reset_hold;
     device_class_set_props(dc, rcar_scif_properties);

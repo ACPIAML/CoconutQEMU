@@ -45,6 +45,10 @@ struct RCarRegbankState {
     void (*watch)(void);
     bool watch_done;
 
+    /* The registers as pairs of address and value, while they are saved */
+    uint32_t num_saved;
+    uint32_t *saved;
+
     /* Used to collapse polling loops in the log */
     hwaddr last_addr;
     uint64_t last_value;

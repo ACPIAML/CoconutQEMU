@@ -31,6 +31,7 @@
 #include "exec/cpu-common.h"
 #include "qemu/thread.h"
 #include "qemu/main-loop.h"
+#include "qemu/processor.h"
 #include "qemu/plugin.h"
 #include "system/cpus.h"
 #include "qemu/guest-random.h"
@@ -510,14 +511,28 @@ void rust_bql_mock_lock(void)
 }
 
 /*
+ * With several vCPU threads the BQL is often busy, but rarely for longer than
+ * it takes to put a thread to sleep and wake it up. Try this often before that.
+ */
+#define BQL_SPIN_TRIES  1000
+
+/*
  * The BQL is taken from so many places that it is worth profiling the
  * callers directly, instead of funneling them all through a single function.
  */
 void bql_lock_impl(const char *file, int line)
 {
     QemuMutexLockFunc bql_lock_fn = qatomic_read(&bql_mutex_lock_func);
+    int i;
 
     g_assert(!bql_locked());
+    for (i = 0; i < BQL_SPIN_TRIES; i++) {
+        if (!qemu_mutex_trylock(&bql)) {
+            return;
+        }
+        cpu_relax();
+        cpu_relax();
+    }
     bql_lock_fn(&bql, file, line);
 }
 

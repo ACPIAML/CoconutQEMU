@@ -22,6 +22,8 @@
 #include "exec/cpu-common.h"
 #include "hw/core/cpu.h"
 #include "qemu/lockable.h"
+#include "qemu/processor.h"
+#include "qemu/timer.h"
 #include "trace/trace-root.h"
 
 QemuMutex qemu_cpu_list_lock;
@@ -187,6 +189,29 @@ static inline void exclusive_idle(void)
     }
 }
 
+/*
+ * Exclusive operations are short. Wait a moment for pending_cpus to drop to
+ * the given value, because sleeping and waking up would take longer.
+ */
+#define EXCLUSIVE_SPIN_NS   50000
+
+static void exclusive_spin(int value)
+{
+    int64_t end = 0;
+    int i;
+
+    while (qatomic_read(&pending_cpus) > value) {
+        for (i = 0; i < 32; i++) {
+            cpu_relax();
+        }
+        if (!end) {
+            end = get_clock() + EXCLUSIVE_SPIN_NS;
+        } else if (get_clock() > end) {
+            break;
+        }
+    }
+}
+
 /* Start an exclusive operation.
    Must only be called from outside cpu_exec.  */
 void start_exclusive(void)
@@ -220,6 +245,12 @@ void start_exclusive(void)
     }
 
     qatomic_set(&pending_cpus, running_cpus + 1);
+    if (running_cpus) {
+        /* As below, no one else can enter an exclusive section */
+        qemu_mutex_unlock(&qemu_cpu_list_lock);
+        exclusive_spin(1);
+        qemu_mutex_lock(&qemu_cpu_list_lock);
+    }
     while (pending_cpus > 1) {
         qemu_cond_wait(&exclusive_cond, &qemu_cpu_list_lock);
     }
@@ -251,6 +282,7 @@ void cpu_exec_start(CPUState *cpu)
 {
     trace_cpu_exec_start(cpu->cpu_index);
 
+    exclusive_spin(0);
     qatomic_set(&cpu->running, true);
 
     /* Write cpu->running before reading pending_cpus.  */

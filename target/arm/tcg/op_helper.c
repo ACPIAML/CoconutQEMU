@@ -25,6 +25,7 @@
 #include "cpu-features.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/probe.h"
+#include "system/tcg.h"
 #include "cpregs.h"
 
 #define SIGNBIT (uint32_t)0x80000000
@@ -472,18 +473,57 @@ void HELPER(sev)(CPUARMState *env)
 {
     CPUState *self = env_cpu(env), *cs;
 
-    BQL_LOCK_GUARD();
-
+    /*
+     * Guests use this to release spinlocks, so avoid disturbing CPUs that are
+     * not waiting for an event. One that is about to sleep sets halt_reason
+     * and halted first, and then checks event_register with the BQL held.
+     */
     CPU_FOREACH(cs) {
         ARMCPU *target_cpu = ARM_CPU(cs);
-        target_cpu->env.event_register = true;
-        if (cs != self) {
+
+        qatomic_xchg(&target_cpu->env.event_register, true);
+        if (cs != self && qatomic_read(&cs->halted) &&
+            qatomic_read(&target_cpu->env.halt_reason) == HALT_WFE) {
+            BQL_LOCK_GUARD();
             qemu_cpu_kick(cs);
         }
     }
 }
 
 #ifndef CONFIG_USER_ONLY
+/*
+ * Putting the thread of a CPU to sleep and waking it up takes much longer than
+ * a guest normally holds a spinlock. Wait this long for an event before that.
+ */
+#define WFE_SPIN_NS     50000
+
+/* Returns true if the CPU should go on, and not sleep */
+static bool wfe_spin(CPUARMState *env)
+{
+    CPUState *cs = env_cpu(env);
+    int64_t end;
+
+    if (!qemu_tcg_mttcg_enabled()) {
+        return false;
+    }
+    end = get_clock() + WFE_SPIN_NS;
+    do {
+        int i;
+
+        for (i = 0; i < 32; i++) {
+            if (qatomic_read(&env->event_register)) {
+                qatomic_set(&env->event_register, false);
+                return true;
+            }
+            if (cpu_loop_exit_requested(cs)) {
+                return true;
+            }
+            cpu_relax();
+        }
+    } while (get_clock() < end);
+    return false;
+}
+
 /*
  * Event Stream events don't do anything apart from wake up sleeping
  * cores. These helpers calculate the next event stream event time so
@@ -622,6 +662,10 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
      * an exclusive region as such and return directly.
      */
     if (env->exclusive_addr != -1) {
+        return;
+    }
+
+    if (wfe_spin(env)) {
         return;
     }
 
@@ -791,14 +835,28 @@ void HELPER(cpsr_write)(CPUARMState *env, uint32_t val, uint32_t mask)
     arm_rebuild_hflags(env);
 }
 
+/*
+ * The hooks keep the performance counters right, and need the BQL. Exception
+ * returns are frequent, so leave them out while nothing is being counted.
+ * Enabling a counter brings its state up to date.
+ */
+static bool el_change_hooks_needed(CPUARMState *env)
+{
+    return arm_feature(env, ARM_FEATURE_V8) ||
+           (env->cp15.c9_pmcr & PMCRE) || (env->cp15.mdcr_el2 & MDCR_HPME);
+}
+
 /* Write the CPSR for a 32-bit exception return */
 void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
 {
+    bool hooks = el_change_hooks_needed(env);
     uint32_t mask;
 
-    bql_lock();
-    arm_call_pre_el_change_hook(env_archcpu(env));
-    bql_unlock();
+    if (hooks) {
+        bql_lock();
+        arm_call_pre_el_change_hook(env_archcpu(env));
+        bql_unlock();
+    }
 
     mask = aarch32_cpsr_valid_mask(env->features, &env_archcpu(env)->isar);
     cpsr_write(env, val, mask, CPSRWriteExceptionReturn);
@@ -815,9 +873,11 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
     env->regs[15] &= (env->thumb ? ~1 : ~3);
     arm_rebuild_hflags(env);
 
-    bql_lock();
-    arm_call_el_change_hook(env_archcpu(env));
-    bql_unlock();
+    if (hooks) {
+        bql_lock();
+        arm_call_el_change_hook(env_archcpu(env));
+        bql_unlock();
+    }
 }
 
 /* Access to user mode registers from privileged modes.  */

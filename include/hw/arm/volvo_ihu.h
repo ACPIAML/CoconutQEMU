@@ -28,6 +28,7 @@ void volvo_ihu_dsp_read_emmc(DeviceState *dev, BlockBackend *blk);
 
 #define TYPE_IHU_FPGA       "volvo-ihu-fpga"
 #define TYPE_IHU_SH_MAILBOX "volvo-ihu-sh-mailbox"
+#define TYPE_IHU_DEBUG      "volvo-ihu-debug-board"
 
 /* OpenGL ES on the host, see volvo_ihu_gl.c */
 void volvo_ihu_gl_init(void);

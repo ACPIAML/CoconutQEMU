@@ -134,7 +134,8 @@ static int rcar_scif_can_receive(void *opaque)
 {
     RCarSCIFState *s = opaque;
 
-    return s->regs[SCSCR / 2] & SCSCR_RE ? fifo8_num_free(&s->rx) : 0;
+    return s->always_receive || (s->regs[SCSCR / 2] & SCSCR_RE) ?
+           fifo8_num_free(&s->rx) : 0;
 }
 
 static void rcar_scif_receive(void *opaque, const uint8_t *buf, int size)

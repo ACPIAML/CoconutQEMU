@@ -248,7 +248,7 @@ static void volvo_ihu_init(MachineState *machine)
 {
     RCarH2State *soc;
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-    DeviceState *flash, *mbox, *display, *dsp;
+    DeviceState *flash, *mbox, *display, *dsp, *debug;
     Chardev *lvds, *subcpu;
     int i;
 
@@ -271,6 +271,13 @@ static void volvo_ihu_init(MachineState *machine)
     }
     qdev_realize(DEVICE(soc), NULL, &error_fatal);
     sysbus_create_simple(TYPE_IHU_FPGA, 0x18000000, NULL);
+
+    debug = qdev_new(TYPE_IHU_DEBUG);
+    object_property_add_child(OBJECT(machine), "debug-board", OBJECT(debug));
+    object_property_set_link(OBJECT(debug), "serial", OBJECT(&soc->scif[0]),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(debug), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(debug), 0, 0x04000000);
 
     display = qdev_new(TYPE_IHU_DISPLAY);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(display), &error_fatal);

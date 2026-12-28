@@ -30,6 +30,7 @@ struct RCarSCIFState {
     qemu_irq drq_rx;
 
     uint8_t kind;
+    bool always_receive;        /* also while the guest has not enabled it */
     uint16_t regs[0x100 / 2];
     Fifo8 rx;
 };

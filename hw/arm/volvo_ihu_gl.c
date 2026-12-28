@@ -3008,7 +3008,7 @@ static bool find_image(hwaddr pa, Image *im)
 }
 
 typedef struct Module {
-    uint32_t vbase, rva, size;
+    uint32_t vbase, rva, size, exports;
     hwaddr text;
 } Module;
 
@@ -3039,11 +3039,16 @@ static bool find_module(const Image *im, const char *want, Module *m)
         m->vbase = phys_u32(e32 + E32_VBASE);
         m->rva = phys_u32(o32 + O32_RVA);
         m->size = MIN(phys_u32(o32 + O32_VSIZE), phys_u32(o32 + O32_PSIZE));
+        m->exports = phys_u32(e32 + E32_EXPORTS);
         return !(phys_u32(o32 + O32_FLAGS) & O32_COMPRESSED) &&
-               image_pa(im, phys_u32(o32 + O32_DATAPTR), &m->text) &&
-               phys_u32(e32 + E32_EXPORTS) - m->rva < m->size;
+               image_pa(im, phys_u32(o32 + O32_DATAPTR), &m->text);
     }
     return false;
+}
+
+static bool find_library(const Image *im, const char *want, Module *m)
+{
+    return find_module(im, want, m) && m->exports - m->rva < m->size;
 }
 
 static int find_hook(const char *name)
@@ -3235,7 +3240,7 @@ static void write_agent(const Image *im, const Module *m, const GArray *exports,
                    "IMGeglInitialize")) {
             continue;
         }
-        if (!dir || !find_module(im, "coredll.dll", &s.module)) {
+        if (!dir || !find_library(im, "coredll.dll", &s.module)) {
             warn_report("ihu-agent: no coredll.dll found in RAM");
             return;
         }
@@ -3323,6 +3328,34 @@ static void new_functions(void)
     gl.unknown = g_ptr_array_new_with_free_func(g_free);
 }
 
+/*
+ * On a start without the snapshot, AppLoader.exe creates the other programs,
+ * signals an event for NEventWatcher.exe, sleeps for a second and closes the
+ * event. If NEventWatcher.exe has not opened it by then, which happens here
+ * because loading programs takes longer, the event is gone and nothing goes on.
+ * Let it sleep for ten seconds, in the code in RAM.
+ */
+static void keep_start_event(const Image *im)
+{
+    Module m;
+    uint32_t i;
+
+    if (!find_module(im, "apploader.exe", &m)) {
+        return;
+    }
+    for (i = 0; i + 16 <= m.size; i += 4) {
+        if (phys_u32(m.text + i) == 0xe3a00ffa &&       /* mov r0, #1000 */
+            phys_u32(m.text + i + 4) >> 24 == 0xeb &&   /* bl  Sleep */
+            phys_u32(m.text + i + 8) == 0xe1a00004 &&   /* mov r0, r4 */
+            phys_u32(m.text + i + 12) >> 24 == 0xeb) {  /* bl  CloseHandle */
+            uint32_t insn = cpu_to_le32(0xe3020710);    /* movw r0, #10000 */
+
+            phys_write(m.text + i, &insn, 4);
+            return;
+        }
+    }
+}
+
 /* Hook the libraries if Windows CE is in memory. Called with the BQL held. */
 bool volvo_ihu_gl_hook(hwaddr ram, uint64_t size)
 {
@@ -3336,8 +3369,8 @@ bool volvo_ihu_gl_hook(hwaddr ram, uint64_t size)
         return false;
     }
     for (pa = ram; pa < ram + size; pa += 64 * 1024) {
-        if (find_image(pa, &im) && find_module(&im, "libimgegl.dll", &egl) &&
-            find_module(&im, "libglesv2.dll", &gles)) {
+        if (find_image(pa, &im) && find_library(&im, "libimgegl.dll", &egl) &&
+            find_library(&im, "libglesv2.dll", &gles)) {
             break;
         }
     }
@@ -3348,6 +3381,7 @@ bool volvo_ihu_gl_hook(hwaddr ram, uint64_t size)
     /* A reset loads the image again, and with it the original functions */
     forget_functions();
     new_functions();
+    keep_start_event(&im);
 
     egl_exports = list_exports(&egl, export_directory(&im, "libimgegl.dll"));
     gles_exports = list_exports(&gles, export_directory(&im, "libglesv2.dll"));

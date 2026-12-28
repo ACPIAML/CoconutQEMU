@@ -489,8 +489,19 @@ static void ihu_subcpu_class_init(ObjectClass *klass, const void *data)
  * FPGA on the external bus. Registers read back what was written, apart from
  * a serial port to another chip: a frame is written to 0xd30 (bit 15: write,
  * bits 14-8: register, bits 7-0: data) and its answer is read from 0xd20.
+ *
+ * There is also a 16550 at 0x400, one register every two bytes. Nothing is
+ * connected to it. Its driver serves interrupts until none is pending, so the
+ * registers have to say that.
  */
 #define FPGA_SIZE       0x1000
+#define FPGA_UART_IIR   0x404   /* FCR when written */
+#define   UART_NO_IRQ           0x01
+#define   UART_FIFO             0x01
+#define   UART_FIFO_ON          0xc0
+#define FPGA_UART_LSR   0x40a
+#define   UART_SENT             0x60
+#define FPGA_UART_MSR   0x40c
 #define FPGA_SPI_STATUS 0xd14
 #define   SPI_RX_READY      1
 #define FPGA_SPI_RX     0xd20
@@ -517,6 +528,13 @@ static uint64_t ihu_fpga_read(void *opaque, hwaddr offset, unsigned size)
     case FPGA_SPI_RX:
         s->spi_ready = false;
         return s->spi_rx;
+    case FPGA_UART_IIR:
+        return UART_NO_IRQ |
+               (s->mem[FPGA_UART_IIR] & UART_FIFO ? UART_FIFO_ON : 0);
+    case FPGA_UART_LSR:
+        return UART_SENT;
+    case FPGA_UART_MSR:
+        return 0;
     }
     qemu_log_mask(LOG_UNIMP, "FPGA: read%d %03x\n", size * 8, (int)offset);
     return ldn_le_p(s->mem + offset, size);

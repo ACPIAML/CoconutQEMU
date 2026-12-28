@@ -294,10 +294,11 @@ static void volvo_ihu_init(MachineState *machine)
                                     volvo_ihu_subcpu_home_button(subcpu));
     }
 
-    /* Covers part of an on-chip RAM */
+    /* Covers parts of the on-chip RAMs */
     mbox = qdev_new(TYPE_IHU_SH_MAILBOX);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(mbox), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(mbox), 0, 0xe63c0000, 1);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(mbox), 1, 0xe63a2000, 1);
 
     for (i = 0; i < ARRAY_SIZE(volvo_ihu_ram); i++) {
         MemoryRegion *mr = g_new(MemoryRegion, 1);
@@ -331,6 +332,7 @@ static void volvo_ihu_init(MachineState *machine)
     if (dinfo) {
         DeviceState *emmc = qdev_new(TYPE_EMMC);
 
+        volvo_ihu_dsp_read_emmc(dsp, blk_by_legacy_dinfo(dinfo));
         qdev_prop_set_drive_err(emmc, "drive", blk_by_legacy_dinfo(dinfo),
                                 &error_fatal);
         qdev_realize_and_unref(emmc, BUS(&soc->mmcif[1].sdbus), &error_fatal);

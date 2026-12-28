@@ -600,6 +600,17 @@ static void ihu_fpga_class_init(ObjectClass *klass, const void *data)
  *   0x090 five error codes
  *
  * No SH-4 code runs here: a started animation is over at once.
+ *
+ * Later it cancels noise and mixes sounds. Windows CE watches that in a third
+ * block:
+ *
+ *   0x008 1 while the program runs
+ *   0x080 noise cancelling: time in ms, 0x0c4 mode, 0 is off
+ *   0x100 sounds: time in ms
+ *
+ * If a time stands still, the guest writes a report to its log, stops some
+ * audio channels and resets the SH-4, again and again. Noise cancelling is off,
+ * so only the other time is needed.
  */
 #define SH_MBOX_SIZE    0x200
 #define SH_MBOX_PLAYER  0x100
@@ -609,11 +620,17 @@ static void ihu_fpga_class_init(ObjectClass *klass, const void *data)
 #define   SH_STOP       0x55000155  /* also the state when stopped */
 #define   SH_START      0x55000255  /* also the state when playing */
 
+#define SH_STATUS_SIZE  0x300
+#define SH_STATUS_RUNS  0x008
+#define SH_STATUS_TICK  0x100
+
 struct IHUSHMailboxState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
     uint8_t mem[SH_MBOX_SIZE];
+    MemoryRegion status_iomem;
+    uint8_t status[SH_STATUS_SIZE];
 };
 OBJECT_DECLARE_SIMPLE_TYPE(IHUSHMailboxState, IHU_SH_MAILBOX)
 
@@ -649,11 +666,40 @@ static const MemoryRegionOps ihu_sh_mailbox_ops = {
     .impl.max_access_size = 4,
 };
 
+static uint64_t ihu_sh_status_read(void *opaque, hwaddr offset, unsigned size)
+{
+    IHUSHMailboxState *s = opaque;
+
+    if (offset == SH_STATUS_TICK && ldl_le_p(s->status + SH_STATUS_RUNS) == 1) {
+        return (uint32_t)qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    }
+    return ldn_le_p(s->status + offset, size);
+}
+
+static void ihu_sh_status_write(void *opaque, hwaddr offset, uint64_t value,
+                                unsigned size)
+{
+    IHUSHMailboxState *s = opaque;
+
+    stn_le_p(s->status + offset, size, value);
+}
+
+static const MemoryRegionOps ihu_sh_status_ops = {
+    .read = ihu_sh_status_read,
+    .write = ihu_sh_status_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 static void ihu_sh_mailbox_reset_hold(Object *obj, ResetType type)
 {
     IHUSHMailboxState *s = IHU_SH_MAILBOX(obj);
 
     memset(s->mem, 0, sizeof(s->mem));
+    memset(s->status, 0, sizeof(s->status));
 }
 
 static void ihu_sh_mailbox_init(Object *obj)
@@ -663,14 +709,18 @@ static void ihu_sh_mailbox_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &ihu_sh_mailbox_ops, s,
                           TYPE_IHU_SH_MAILBOX, SH_MBOX_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    memory_region_init_io(&s->status_iomem, obj, &ihu_sh_status_ops, s,
+                          "volvo-ihu-sh-status", SH_STATUS_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->status_iomem);
 }
 
 static const VMStateDescription vmstate_ihu_sh_mailbox = {
     .name = "ihu-sh-mailbox",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_BUFFER(mem, IHUSHMailboxState),
+        VMSTATE_BUFFER_V(status, IHUSHMailboxState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

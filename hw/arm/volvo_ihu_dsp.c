@@ -3,8 +3,8 @@
  *
  * A DSP next to the sub-CPU mixes short recordings into what is playing, such
  * as the click when a button on the screen is tapped. Windows CE does not play
- * these, but asks for them by number. They are in a file that the unit keeps
- * for the DSP:
+ * these, but asks for them by number. The unit keeps them for the DSP on the
+ * eMMC, outside of the partitions:
  *
  *   0 "FGHD", 4 size of the header, 20 number of recordings,
  *   24- for each: offset from the end of the header, size
@@ -16,16 +16,18 @@
 #include "qemu/osdep.h"
 #include "qemu/audio.h"
 #include "qemu/bswap.h"
-#include "qemu/datadir.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/arm/volvo_ihu.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
+#include "system/block-backend.h"
 
-#define SOUNDS_FILE         "FG_PCM.bin"
+#define SOUNDS_EMMC_OFFSET  (11796480ULL * 512)
+#define SOUNDS_MAX_SIZE     (64 * MiB)
 #define SOUNDS_MAGIC        "FGHD"
 #define SOUNDS_HEADER_SIZE  4
 #define SOUNDS_COUNT        20
@@ -50,7 +52,6 @@ struct IHUDSPState {
     SWVoiceOut *voice;
     char *path;
     uint8_t *file;
-    gsize file_size;
     const uint8_t *data;    /* what is left to play */
     size_t len;
 };
@@ -87,7 +88,7 @@ void volvo_ihu_dsp_sound(DeviceState *dev, unsigned number)
         return;
     }
     if (!s->file) {
-        warn_report_once("no sound for taps: %s was not found", SOUNDS_FILE);
+        warn_report_once("no sound for taps: the eMMC has none");
         return;
     }
     number -= TOUCH_SOUND_FIRST;
@@ -101,26 +102,50 @@ void volvo_ihu_dsp_sound(DeviceState *dev, unsigned number)
     audio_be_set_active_out(s->audio_be, s->voice, true);
 }
 
-static bool ihu_dsp_file_valid(const uint8_t *file, uint64_t size)
+/*
+ * How much of the file the touch sounds need, or 0 if it has no sounds. The
+ * start of the file must have room for the entries of these sounds.
+ */
+#define SOUNDS_START        (SOUNDS_TABLE + TOUCH_SOUND_LAST * 8)
+
+static uint64_t ihu_dsp_sounds_size(const uint8_t *start)
 {
-    uint64_t header, count, i;
+    uint64_t header = ldl_le_p(start + SOUNDS_HEADER_SIZE);
+    uint64_t count = ldl_le_p(start + SOUNDS_COUNT);
+    uint64_t size = header;
+    int i;
 
-    if (size < SOUNDS_TABLE || memcmp(file, SOUNDS_MAGIC, 4)) {
-        return false;
+    if (memcmp(start, SOUNDS_MAGIC, 4) || count < TOUCH_SOUND_LAST ||
+        SOUNDS_TABLE + count * 8 > header) {
+        return 0;
     }
-    header = ldl_le_p(file + SOUNDS_HEADER_SIZE);
-    count = ldl_le_p(file + SOUNDS_COUNT);
-    if (header > size || SOUNDS_TABLE + count * 8 > header) {
-        return false;
-    }
-    for (i = 0; i < count; i++) {
-        const uint8_t *entry = file + SOUNDS_TABLE + i * 8;
+    for (i = 0; i < TOUCH_SOUND_LAST; i++) {
+        const uint8_t *entry = start + SOUNDS_TABLE + i * 8;
 
-        if (header + ldl_le_p(entry) + ldl_le_p(entry + 4) > size) {
-            return false;
-        }
+        size = MAX(size, header + ldl_le_p(entry) + ldl_le_p(entry + 4));
     }
-    return true;
+    return size <= SOUNDS_MAX_SIZE ? size : 0;
+}
+
+void volvo_ihu_dsp_read_emmc(DeviceState *dev, BlockBackend *blk)
+{
+    IHUDSPState *s = IHU_DSP(dev);
+    uint8_t start[SOUNDS_START];
+    g_autofree uint8_t *file = NULL;
+    uint64_t size;
+
+    if (s->file ||
+        blk_pread(blk, SOUNDS_EMMC_OFFSET, sizeof(start), start, 0) < 0) {
+        return;
+    }
+    size = ihu_dsp_sounds_size(start);
+    if (!size) {
+        return;
+    }
+    file = g_malloc(size);
+    if (blk_pread(blk, SOUNDS_EMMC_OFFSET, size, file, 0) >= 0) {
+        s->file = g_steal_pointer(&file);
+    }
 }
 
 static void ihu_dsp_realize(DeviceState *dev, Error **errp)
@@ -131,21 +156,22 @@ static void ihu_dsp_realize(DeviceState *dev, Error **errp)
         .fmt = AUDIO_FORMAT_S16,
     };
     IHUDSPState *s = IHU_DSP(dev);
-    g_autofree char *path = s->path ? g_strdup(s->path) :
-                            qemu_find_file(QEMU_FILE_TYPE_BIOS, SOUNDS_FILE);
-    g_autoptr(GError) err = NULL;
 
     if (!audio_be_check(&s->audio_be, errp)) {
         return;
     }
-    if (path) {
-        if (!g_file_get_contents(path, (char **)&s->file, &s->file_size,
-                                 &err)) {
+    if (s->path) {
+        g_autoptr(GError) err = NULL;
+        gsize size;
+        uint64_t need;
+
+        if (!g_file_get_contents(s->path, (char **)&s->file, &size, &err)) {
             error_setg(errp, "%s", err->message);
             return;
         }
-        if (!ihu_dsp_file_valid(s->file, s->file_size)) {
-            error_setg(errp, "%s is not a file with sounds", path);
+        need = size < SOUNDS_START ? 0 : ihu_dsp_sounds_size(s->file);
+        if (!need || need > size) {
+            error_setg(errp, "%s is not a file with sounds", s->path);
             g_clear_pointer(&s->file, g_free);
             return;
         }
@@ -166,6 +192,7 @@ static void ihu_dsp_reset_hold(Object *obj, ResetType type)
 
 static const Property ihu_dsp_properties[] = {
     DEFINE_AUDIO_PROPERTIES(IHUDSPState, audio_be),
+    /* A file to use instead of the sounds on the eMMC */
     DEFINE_PROP_STRING("sounds", IHUDSPState, path),
 };
 

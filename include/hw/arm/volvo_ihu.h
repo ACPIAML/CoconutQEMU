@@ -24,6 +24,7 @@ qemu_irq volvo_ihu_subcpu_home_button(Chardev *chr);
 /* Plays short sounds that the guest asks for by number */
 #define TYPE_IHU_DSP        "volvo-ihu-dsp"
 void volvo_ihu_dsp_sound(DeviceState *dev, unsigned number);
+void volvo_ihu_dsp_read_emmc(DeviceState *dev, BlockBackend *blk);
 
 #define TYPE_IHU_FPGA       "volvo-ihu-fpga"
 #define TYPE_IHU_SH_MAILBOX "volvo-ihu-sh-mailbox"

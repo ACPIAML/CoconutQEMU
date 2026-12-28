@@ -60,6 +60,9 @@
 
 #define INVALID_ADDRESS     UINT32_MAX
 
+/* Largest read from the backend for READ_MULTIPLE_BLOCK */
+#define SD_READAHEAD_MAX    (1 * MiB)
+
 typedef enum {
     sd_r0 = 0,    /* no response */
     sd_r1,        /* normal response command */
@@ -196,6 +199,10 @@ struct SDState {
     uint32_t data_offset;
     size_t data_size;
     uint8_t data[512];
+    /* Data read ahead by READ_MULTIPLE_BLOCK, only valid within that command */
+    uint8_t *readahead;
+    uint64_t readahead_start;
+    uint32_t readahead_len;
     struct {
         uint32_t write_counter;
         uint8_t key[RPMB_KEY_MAC_LEN];
@@ -554,7 +561,7 @@ static void emmc_set_csd(SDState *sd, uint64_t size)
     sd->csd[0] = (3 << 6) | (4 << 2); /* Spec v4.3 with EXT_CSD */
     sd->csd[1] = (1 << 3) | 6; /* Asynchronous data access time: 1ms */
     sd->csd[2] = 0x00;
-    sd->csd[3] = (1 << 3) | 3;; /* Maximum bus clock frequency: 100MHz */
+    sd->csd[3] = 0x32; /* Maximum bus clock frequency before HS: 26MHz */
     sd->csd[4] = 0x0f;
     if (size <= 2 * GiB) {
         /* use 1k blocks */
@@ -1084,6 +1091,7 @@ static int sd_vmstate_post_load(void *opaque, int version_id)
     if (sd->blk_len > sizeof(sd->data)) {
         return -EINVAL;
     }
+    sd->readahead_len = 0;
 
     return 0;
 }
@@ -1136,6 +1144,40 @@ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
     if (!sd->blk || blk_pread(sd->blk, addr, len, sd->data, 0) < 0) {
         fprintf(stderr, "sd_blk_read: read error on host side\n");
     }
+}
+
+/*
+ * Like sd_blk_read() for the next block of READ_MULTIPLE_BLOCK. Reading the
+ * backend one block at a time is slow, so fetch more than needed.
+ */
+static void sd_blk_read_multiple(SDState *sd, uint64_t addr, uint32_t len)
+{
+    uint64_t start = addr + sd_part_offset(sd);
+    uint64_t want;
+    int64_t size;
+
+    if (start < sd->readahead_start ||
+        start + len > sd->readahead_start + sd->readahead_len) {
+        /* Without a block count, start small and grow */
+        want = sd->multi_blk_cnt ? (uint64_t)sd->multi_blk_cnt * len
+                                 : MAX(sd->readahead_len * 2, 4 * KiB);
+        size = sd->blk ? blk_getlength(sd->blk) : -1;
+        want = MIN(want, SD_READAHEAD_MAX);
+        want = size > (int64_t)start ? MIN(want, size - start) : 0;
+        if (!sd->readahead) {
+            sd->readahead = g_malloc(SD_READAHEAD_MAX);
+        }
+        sd->readahead_len = 0;
+        if (want < len ||
+            blk_pread(sd->blk, start, want, sd->readahead, 0) < 0) {
+            sd_blk_read(sd, addr, len);
+            return;
+        }
+        sd->readahead_start = start;
+        sd->readahead_len = want;
+    }
+    trace_sdcard_read_block(addr, len);
+    memcpy(sd->data, sd->readahead + (start - sd->readahead_start), len);
 }
 
 static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
@@ -1854,6 +1896,37 @@ static sd_rsp_type_t emmc_cmd_SEND_EXT_CSD(SDState *sd, SDRequest req)
                                  sd->ext_csd, sizeof(sd->ext_csd));
 }
 
+/* CMD19: the host sends a pattern that depends on the bus width */
+static sd_rsp_type_t emmc_cmd_BUSTEST_W(SDState *sd, SDRequest req)
+{
+    return sd_cmd_to_receivingdata(sd, req, 0, 0);
+}
+
+/* CMD14: return the pattern with the first two bits of each line inverted */
+static sd_rsp_type_t emmc_cmd_BUSTEST_R(SDState *sd, SDRequest req)
+{
+    uint8_t reply[sizeof(sd->data)] = { };
+
+    if (sd->state != sd_receivingdata_state || sd->current_cmd != 19 ||
+        !sd->data_offset) {
+        return sd_invalid_state_for_cmd(sd, req);
+    }
+    switch (sd->data[0]) {
+    case 0x80:  /* 1 line */
+        reply[0] = 0x40;
+        break;
+    case 0x5a:  /* 4 lines */
+        reply[0] = 0xa5;
+        break;
+    case 0x55:  /* 8 lines */
+        reply[0] = 0xaa;
+        reply[1] = 0x55;
+        break;
+    }
+    sd->state = sd_transfer_state;
+    return sd_cmd_to_sendingdata(sd, req, 0, reply, sd->data_offset);
+}
+
 static sd_rsp_type_t spi_cmd_SEND_CxD(SDState *sd, SDRequest req,
                                       const void *data, size_t size)
 {
@@ -2514,6 +2587,7 @@ static size_t sd_do_command(SDState *sd, SDRequest *req,
     sd_rsp_type_t rtype;
     int rsplen;
 
+    sd->readahead_len = 0;
     if (!sd->blk || !blk_is_inserted(sd->blk)) {
         return 0;
     }
@@ -2709,6 +2783,12 @@ static size_t sd_write_data(SDState *sd, const void *buf, size_t length)
                            sd->last_cmd_name,
                            sd->current_cmd, sd->data_offset, buf, length);
     switch (sd->current_cmd) {
+    case 19:  /* CMD19:  BUSTEST_W (eMMC), any length */
+        length = MIN(length, sizeof(sd->data) - sd->data_offset);
+        memcpy(sd->data + sd->data_offset, buf, length);
+        sd->data_offset += length;
+        break;
+
     case 24:  /* CMD24:  WRITE_SINGLE_BLOCK */
         if (sd_generic_write_data(sd, buf, &length)) {
             /* TODO: Check CRC before committing */
@@ -2870,6 +2950,7 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
     case 9:  /* CMD9:   SEND_CSD */
     case 10: /* CMD10:  SEND_CID */
     case 13: /* ACMD13: SD_STATUS */
+    case 14: /* CMD14:  BUSTEST_R (eMMC) */
     case 17: /* CMD17:  READ_SINGLE_BLOCK */
     case 19: /* CMD19:  SEND_TUNING_BLOCK (SD) */
     case 22: /* ACMD22: SEND_NUM_WR_BLOCKS */
@@ -2880,27 +2961,27 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
         break;
 
     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
-        /*
-         * We will only read one byte at a time. We will be called again with
-         * the remaining buffer.
-         */
-        length = 1;
-
         if (sd->data_offset == 0) {
             if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
                                   sd->data_start, blk_len)) {
                 *value = dummy_byte;
-                return length;
+                return 1;
             }
             partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
                     & EXT_CSD_PART_CONFIG_ACC_MASK;
             if (partition_access == EXT_CSD_PART_CONFIG_ACC_RPMB) {
                 emmc_rpmb_blk_read(sd, sd->data_start, blk_len);
             } else {
-                sd_blk_read(sd, sd->data_start, blk_len);
+                sd_blk_read_multiple(sd, sd->data_start, blk_len);
             }
         }
-        *value = sd->data[sd->data_offset++];
+        /*
+         * Stop at the end of the block. We will be called again with the
+         * remaining buffer.
+         */
+        length = MIN(length, blk_len - sd->data_offset);
+        memcpy(buf, sd->data + sd->data_offset, length);
+        sd->data_offset += length;
 
         if (sd->data_offset >= blk_len) {
             sd->data_start += blk_len;
@@ -3061,11 +3142,11 @@ static const SDProto sd_proto_emmc = {
         [11] = {1,  sd_adtc, "READ_DAT_UNTIL_STOP", sd_cmd_unimplemented},
         [12] = {0,  sd_ac,   "STOP_TRANSMISSION", sd_cmd_STOP_TRANSMISSION},
         [13] = {0,  sd_ac,   "SEND_STATUS", sd_cmd_SEND_STATUS},
-        [14] = {0,  sd_adtc, "BUSTEST_R", sd_cmd_unimplemented},
+        [14] = {0,  sd_adtc, "BUSTEST_R", emmc_cmd_BUSTEST_R},
         [15] = {0,  sd_ac,   "GO_INACTIVE_STATE", sd_cmd_GO_INACTIVE_STATE},
         [16] = {2,  sd_ac,   "SET_BLOCKLEN", sd_cmd_SET_BLOCKLEN},
         [17] = {2,  sd_adtc, "READ_SINGLE_BLOCK", sd_cmd_READ_SINGLE_BLOCK},
-        [19] = {0,  sd_adtc, "BUSTEST_W", sd_cmd_unimplemented},
+        [19] = {0,  sd_adtc, "BUSTEST_W", emmc_cmd_BUSTEST_W},
         [20] = {3,  sd_adtc, "WRITE_DAT_UNTIL_STOP", sd_cmd_unimplemented},
         [23] = {2,  sd_ac,   "SET_BLOCK_COUNT", sd_cmd_SET_BLOCK_COUNT},
         [24] = {4,  sd_adtc, "WRITE_SINGLE_BLOCK", sd_cmd_WRITE_SINGLE_BLOCK},
@@ -3102,6 +3183,7 @@ static void sd_instance_finalize(Object *obj)
     SDState *sd = SDMMC_COMMON(obj);
 
     timer_free(sd->ocr_power_timer);
+    g_free(sd->readahead);
 }
 
 static void sd_blk_size_error(SDState *sd, int64_t blk_size,

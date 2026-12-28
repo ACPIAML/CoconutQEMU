@@ -857,14 +857,21 @@ static void complete_collecting_data(Flash *s)
         break;
     case RDID_90:
     case RDID_AB:
-        if (get_man(s) == MAN_SST) {
+        if (get_man(s) == MAN_SST ||
+            (get_man(s) == MAN_MACRONIX && s->cmd_in_progress == RDID_90)) {
             if (s->cur_addr <= 1) {
+                uint8_t dev_id = s->pi->id[2];
+
+                /* Macronix: one less than the JEDEC capacity code */
+                if (get_man(s) == MAN_MACRONIX) {
+                    dev_id--;
+                }
                 if (s->cur_addr) {
-                    s->data[0] = s->pi->id[2];
+                    s->data[0] = dev_id;
                     s->data[1] = s->pi->id[0];
                 } else {
                     s->data[0] = s->pi->id[0];
-                    s->data[1] = s->pi->id[2];
+                    s->data[1] = dev_id;
                 }
                 s->pos = 0;
                 s->len = 2;

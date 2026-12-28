@@ -7,6 +7,7 @@
 #define HW_ARM_VOLVO_IHU_H
 
 #include "exec/hwaddr.h"
+#include "net/net.h"
 #include "target/arm/cpu-qom.h"
 
 /* Character devices that answer like the chip on the other end */
@@ -22,6 +23,10 @@ void volvo_ihu_subcpu_connect(Chardev *chr, qemu_irq display_power,
 qemu_irq volvo_ihu_subcpu_home_button(Chardev *chr);
 
 /* Plays short sounds that the guest asks for by number */
+/* The car's Ethernet, with the module for mobile data at the other end */
+#define TYPE_IHU_VCM        "volvo-ihu-vcm"
+void volvo_ihu_vcm_connect(DeviceState *dev, NICConf *conf);
+
 #define TYPE_IHU_DSP        "volvo-ihu-dsp"
 void volvo_ihu_dsp_sound(DeviceState *dev, unsigned number);
 void volvo_ihu_dsp_read_emmc(DeviceState *dev, BlockBackend *blk);

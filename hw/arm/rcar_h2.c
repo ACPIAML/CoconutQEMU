@@ -190,6 +190,7 @@ static void rcar_h2_init(Object *obj)
     for (i = 0; i < RCAR_H2_NUM_USB; i++) {
         object_initialize_child(obj, "usb[*]", &s->usb[i], TYPE_RCAR_USB);
     }
+    object_initialize_child(obj, "ether", &s->ether, TYPE_RCAR_ETHER);
     object_initialize_child(obj, "2dg", &s->g2d, TYPE_RCAR_2DG);
     object_initialize_child(obj, "du", &s->du, TYPE_RCAR_DU);
     object_initialize_child(obj, "qspi", &s->qspi, TYPE_RCAR_QSPI);
@@ -402,6 +403,12 @@ static void rcar_h2_realize(DeviceState *dev, Error **errp)
         sysbus_mmio_map(sbd, 2, base + 0x1000);
         sysbus_connect_irq(sbd, 0, rcar_h2_spi(s, rcar_h2_usb_irq[i]));
     }
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->ether), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->ether), 0, 0xee700000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->ether), 0, rcar_h2_spi(s, 162));
 
     for (i = 0; i < RCAR_H2_NUM_DMAC; i++) {
         SysBusDevice *sbd = SYS_BUS_DEVICE(&s->dmac[i]);

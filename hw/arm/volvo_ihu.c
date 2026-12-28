@@ -19,6 +19,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/i2c/i2c.h"
+#include "hw/net/lan9303.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
@@ -248,7 +249,7 @@ static void volvo_ihu_init(MachineState *machine)
 {
     RCarH2State *soc;
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-    DeviceState *flash, *mbox, *display, *dsp, *debug;
+    DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm;
     Chardev *lvds, *subcpu;
     int i;
 
@@ -269,6 +270,9 @@ static void volvo_ihu_init(MachineState *machine)
         qdev_prop_set_string(DEVICE(&soc->sound), "audiodev",
                              machine->audiodev);
     }
+    vcm = qdev_new(TYPE_IHU_VCM);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(vcm), &error_fatal);
+    volvo_ihu_vcm_connect(vcm, &soc->ether.conf);
     qdev_realize(DEVICE(soc), NULL, &error_fatal);
     sysbus_create_simple(TYPE_IHU_FPGA, 0x18000000, NULL);
 
@@ -358,6 +362,7 @@ static void volvo_ihu_init(MachineState *machine)
         qdev_realize_and_unref(hdd, BUS(&soc->sata[0].bus), &error_fatal);
     }
 
+    i2c_slave_create_simple(soc->i2c[2].bus, TYPE_LAN9303, 0x0a);
     /* Display dot clock generator */
     i2c_slave_create_simple(soc->i2c[2].bus, TYPE_IHU_I2C_REGS, 0x5a);
 

@@ -18,6 +18,7 @@
 #include "hw/misc/rcar_mlb.h"
 #include "hw/misc/rcar_regbank.h"
 #include "hw/misc/rcar_sysc.h"
+#include "hw/net/rcar_ether.h"
 #include "hw/sd/rcar_mmcif.h"
 #include "hw/ssi/rcar_qspi.h"
 #include "hw/timer/rcar_tmu.h"
@@ -54,6 +55,7 @@ struct RCarH2State {
     RCarMLBState mlb;
     RCarSATAState sata[RCAR_H2_NUM_SATA];
     RCarUSBState usb[RCAR_H2_NUM_USB];
+    RCarEtherState ether;
     MemoryRegion apmu_alias;
     RCar2DGState g2d;
     RCarDUState du;

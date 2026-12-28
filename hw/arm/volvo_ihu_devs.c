@@ -89,6 +89,7 @@ struct IHUSubCPU {
     uint16_t call_seq;
     qemu_irq display_power;
     DeviceState *dsp;
+    DeviceState *car;
     Notifier powerdown;
     QEMUTimer *power_off;
     bool switching_off;
@@ -142,7 +143,7 @@ void volvo_ihu_subcpu_connect(Chardev *chr, qemu_irq display_power,
     vmstate_register_any(NULL, &vmstate_ihu_subcpu, s);
 }
 
-/* Requests with a fixed answer: a parked car, switched on, with a driver */
+/* Requests with a fixed answer. volvo_ihu_car.c has those about the car */
 static const struct {
     uint8_t cmd;
     uint8_t sub;
@@ -154,11 +155,6 @@ static const struct {
     { 0x96, 0x0b, 0x8b, 1, { 0 } },
     { 0x96, 0x1e, 0x9e, 1, { 0 } },
     { 0x53, 0x05, 0x85, 1, { 0 } },
-    /*
-     * Unit status: on, ignition, backlight, infotainment mode (1 is on) and
-     * the car's usage mode (0x0b is active). The rest is not known.
-     */
-    { 0x96, 0x0f, 0x8f, 10, { 1, 1, 1, 1, 0x0b } },
     /*
      * How the car is equipped. The sub-CPU sends this without being asked, and
      * the guest starts none of its applications before it has it. The values
@@ -213,6 +209,25 @@ static void ihu_subcpu_queue_pop(IHUSubCPU *s)
 {
     s->queue_head = (s->queue_head + 1) % SUBCPU_QUEUE_LEN;
     s->queue_used--;
+}
+
+/* Leaves room for answers in the queue */
+bool volvo_ihu_subcpu_send(Chardev *chr, uint8_t cmd, uint8_t sub,
+                           const uint8_t *data, int len)
+{
+    IHUSubCPU *s = CHARDEV_IHU_SUBCPU(chr);
+
+    if (s->queue_used >= SUBCPU_QUEUE_LEN / 2) {
+        return false;
+    }
+    ihu_subcpu_queue(s, cmd, sub, data, len);
+    ihu_subcpu_kick(s);
+    return true;
+}
+
+void volvo_ihu_subcpu_set_car(Chardev *chr, DeviceState *car)
+{
+    CHARDEV_IHU_SUBCPU(chr)->car = car;
 }
 
 /* The guest learns which button is pressed, and 0 when none is any more */
@@ -392,6 +407,9 @@ static void ihu_subcpu_message(IHUSubCPU *s)
                s->switching_off) {
         timer_mod(s->power_off, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
                   POWER_OFF_DELAY_MS);
+    }
+    if (s->car) {
+        volvo_ihu_car_request(s->car, s->buf[0], s->buf[1]);
     }
     for (i = 0; i < ARRAY_SIZE(subcpu_answers); i++) {
         if (s->buf[0] == subcpu_answers[i].cmd &&

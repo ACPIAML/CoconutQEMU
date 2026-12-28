@@ -249,7 +249,7 @@ static void volvo_ihu_init(MachineState *machine)
 {
     RCarH2State *soc;
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-    DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm;
+    DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm, *car;
     Chardev *lvds, *subcpu;
     int i;
 
@@ -303,6 +303,11 @@ static void volvo_ihu_init(MachineState *machine)
                                  dsp);
         qdev_connect_gpio_out_named(display, "home", 0,
                                     volvo_ihu_subcpu_home_button(subcpu));
+        car = qdev_new(TYPE_IHU_CAR);
+        object_property_add_child(OBJECT(machine), "car", OBJECT(car));
+        volvo_ihu_car_connect(car, subcpu);
+        qdev_realize_and_unref(car, NULL, &error_fatal);
+        volvo_ihu_subcpu_set_car(subcpu, car);
     }
 
     /* Covers parts of the on-chip RAMs */

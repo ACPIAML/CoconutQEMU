@@ -1,0 +1,53 @@
+/*
+ * Volvo SPA+ IHU: stand-ins for the chips around the SoC
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+#ifndef HW_ARM_VOLVO_IHU_H
+#define HW_ARM_VOLVO_IHU_H
+
+#include "exec/hwaddr.h"
+#include "target/arm/cpu-qom.h"
+
+/* Character devices that answer like the chip on the other end */
+#define TYPE_CHARDEV_IHU_SUBCPU "chardev-ihu-subcpu"
+#define TYPE_CHARDEV_IHU_LVDS   "chardev-ihu-lvds"
+#define TYPE_CHARDEV_IHU_BLUETOOTH "chardev-ihu-bluetooth"
+
+/* The centre display is on the far side of the LVDS link */
+#define TYPE_IHU_DISPLAY    "volvo-ihu-display"
+void volvo_ihu_lvds_connect(Chardev *chr, DeviceState *display);
+void volvo_ihu_subcpu_connect(Chardev *chr, qemu_irq display_power,
+                              DeviceState *dsp);
+
+/* Plays short sounds that the guest asks for by number */
+#define TYPE_IHU_DSP        "volvo-ihu-dsp"
+void volvo_ihu_dsp_sound(DeviceState *dev, unsigned number);
+
+#define TYPE_IHU_FPGA       "volvo-ihu-fpga"
+#define TYPE_IHU_SH_MAILBOX "volvo-ihu-sh-mailbox"
+
+/* OpenGL ES on the host, see volvo_ihu_gl.c */
+void volvo_ihu_gl_init(void);
+void volvo_ihu_gl_add_cpu(ARMCPU *cpu);
+bool volvo_ihu_gl_hook(hwaddr ram, uint64_t size);
+
+/* A program inside Windows CE that works for the host, see volvo_ihu_agent.c */
+#define IHU_AGENT_FIRST     0xf000
+enum {
+    IHU_AGENT_BOOT = IHU_AGENT_FIRST,
+    IHU_AGENT_BOOT_READ,
+    IHU_AGENT_BOOT_DONE,
+    IHU_AGENT_READ,
+    IHU_AGENT_WRITE,
+};
+void volvo_ihu_agent_class_init(ObjectClass *oc);
+void volvo_ihu_agent_init(void);
+void volvo_ihu_agent_trap(CPUArchState *env, unsigned op);
+/* Returns the number of words, or 0 if there is nothing to start */
+unsigned volvo_ihu_agent_boot_code(uint32_t *code, unsigned max_words,
+                                   uint32_t (*find)(void *opaque,
+                                                    const char *name),
+                                   void *opaque, unsigned hook);
+
+#endif

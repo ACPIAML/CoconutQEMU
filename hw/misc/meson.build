@@ -1,3 +1,4 @@
+system_ss.add(when: 'CONFIG_RCAR_H2', if_true: files('rcar_cpuctl.c', 'rcar_mlb.c', 'rcar_regbank.c', 'rcar_sysc.c'))
 system_ss.add(when: 'CONFIG_APPLESMC', if_true: files('applesmc.c'))
 
 system_ss.add(when: 'CONFIG_EDU', if_true: files('edu.c'))

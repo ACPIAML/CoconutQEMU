@@ -23,6 +23,14 @@ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic.c'))
 arm_common_ss.add(when: 'CONFIG_OMAP', if_true: files('omap1.c'))
 arm_common_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('allwinner-a10.c', 'cubieboard.c'))
 arm_common_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orangepi.c'))
+arm_common_ss.add(when: 'CONFIG_RCAR_H2', if_true: files('rcar_h2.c', 'volvo_ihu.c', 'volvo_ihu_agent.c', 'volvo_ihu_bt.c', 'volvo_ihu_devs.c', 'volvo_ihu_display.c', 'volvo_ihu_dsp.c'))
+ihu_egl = dependency('egl', method: 'pkg-config', required: false)
+ihu_gles = dependency('glesv2', method: 'pkg-config', required: false)
+if ihu_egl.found() and ihu_gles.found()
+  arm_common_ss.add(when: 'CONFIG_RCAR_H2', if_true: [files('volvo_ihu_gl.c'), ihu_egl, ihu_gles])
+else
+  arm_common_ss.add(when: 'CONFIG_RCAR_H2', if_true: files('volvo_ihu_gl_stub.c'))
+endif
 arm_common_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40.c', 'bananapi_m2u.c'))
 arm_common_ss.add(when: 'CONFIG_MAX78000_SOC', if_true: files('max78000_soc.c'))
 arm_common_ss.add(when: 'CONFIG_RASPI', if_true: files(

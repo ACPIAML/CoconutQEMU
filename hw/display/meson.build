@@ -144,5 +144,6 @@ if config_all_devices.has_key('CONFIG_VIRTIO_VGA')
 endif
 
 system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
+system_ss.add(when: 'CONFIG_RCAR_H2', if_true: files('rcar_2dg.c', 'rcar_du.c'))
 
 modules += { 'hw-display': hw_display_modules }

@@ -774,3 +774,17 @@ config AXIADO_EVK
     default y
     depends on TCG && ARM
     select AXIADO_SOC
+
+config RCAR_H2
+    bool
+    default y
+    depends on TCG && ARM
+    select ARM_GIC
+    select I2C
+    select IDE_BUS
+    select IDE_DEV
+    select SD
+    select SSI
+    select SSI_M25P80
+    select USB_EHCI_SYSBUS
+    select USB_OHCI_SYSBUS

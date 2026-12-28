@@ -63,6 +63,9 @@ static void rcar_i2c_send_byte(RCarI2CState *s)
         rcar_i2c_stop(s);
     } else if (i2c_send(s->bus, s->regs[ICRXTX])) {
         s->regs[ICMSR] |= ICMSR_MNR;
+    } else if (s->regs[ICMCR] & ICMCR_ESG) {
+        /* Still set after the byte: a repeated start, maybe to read */
+        rcar_i2c_start(s);
     } else {
         s->regs[ICMSR] |= ICMSR_MDE | ICMSR_MDT;
     }

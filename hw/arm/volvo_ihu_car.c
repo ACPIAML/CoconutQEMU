@@ -10,6 +10,8 @@
  *   85 85   status when it changes, 85 84 as an answer: on, ignition,
  *           backlight, infotainment, usage mode, car mode, energy and power
  *           level. 96 8f has two more bytes, which are not known
+ *   a2 88   local time: year from 2000, month, day, hour, minute, second and
+ *           1 if it is valid. The clock shows nothing before it gets this
  *   a9 85   speed in steps of 0.00391 m/s, high byte first
  *   ad 8f   motion, for everything else
  *   ad 93   locks: state and what has locked them
@@ -67,6 +69,10 @@ typedef enum CarSignal {
 
 #define CAR_MAX_DATA        8
 
+#define CMD_TIME            0xa2
+#define TIME_CHANGE         0x88
+#define TIME_TO_MINUTE      5       /* bytes from the year to the minute */
+
 static const struct {
     uint8_t cmd;
     uint8_t sub;
@@ -100,6 +106,9 @@ struct IHUCarState {
     uint8_t sent[CAR_SIGNALS * CAR_MAX_DATA];
     uint64_t distance_um;
     uint64_t fuel_nl;
+    /* Not in snapshots: the guest's clock is behind when one is loaded */
+    bool time_known;
+    uint8_t time_sent[TIME_TO_MINUTE];
 
     /* Set by the user */
     uint8_t usage_mode;
@@ -169,6 +178,25 @@ static void ihu_car_value(IHUCarState *s, CarSignal signal, uint8_t *data)
     }
 }
 
+/* The time of the host, once a minute. The guest counts on by itself */
+static void ihu_car_update_time(IHUCarState *s)
+{
+    g_autoptr(GDateTime) now = g_date_time_new_now_local();
+    const uint8_t data[] = {
+        g_date_time_get_year(now) - 2000, g_date_time_get_month(now),
+        g_date_time_get_day_of_month(now), g_date_time_get_hour(now),
+        g_date_time_get_minute(now), g_date_time_get_second(now), 1
+    };
+
+    if (s->active &&
+        !(s->time_known && !memcmp(s->time_sent, data, TIME_TO_MINUTE)) &&
+        volvo_ihu_subcpu_send(s->subcpu, CMD_TIME, TIME_CHANGE, data,
+                              sizeof(data))) {
+        memcpy(s->time_sent, data, TIME_TO_MINUTE);
+        s->time_known = true;
+    }
+}
+
 /* Tell the guest what has changed */
 static void ihu_car_update(IHUCarState *s)
 {
@@ -202,6 +230,7 @@ static void ihu_car_tick(void *opaque)
         s->fuel_nl += (uint64_t)s->fuel_use * CAR_TICK_MS * 10 / 36;
     }
     ihu_car_update(s);
+    ihu_car_update_time(s);
     timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + CAR_TICK_MS);
 }
 
@@ -227,6 +256,7 @@ void volvo_ihu_car_request(DeviceState *dev, uint8_t cmd, uint8_t sub)
         /* Programs ask for this when they start, and need the rest, too */
         ihu_car_answer(s, CAR_STATUS, cmd, 0x84, 8);
         s->known = 0;
+        s->time_known = false;
         break;
     case 0x5303:
         ihu_car_answer(s, CAR_GEAR, cmd, 0x83, 1);
@@ -282,6 +312,7 @@ static void ihu_car_reset_hold(Object *obj, ResetType type)
 
     s->active = false;
     s->known = 0;
+    s->time_known = false;
 }
 
 static void ihu_car_realize(DeviceState *dev, Error **errp)
@@ -328,10 +359,19 @@ CAR_BOOL(night)
  * What the user has set is not part of a snapshot. The guest is told if it
  * knows something else.
  */
+static int ihu_car_post_load(void *opaque, int version_id)
+{
+    IHUCarState *s = opaque;
+
+    s->time_known = false;
+    return 0;
+}
+
 static const VMStateDescription vmstate_ihu_car = {
     .name = "ihu-car",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = ihu_car_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(active, IHUCarState),
         VMSTATE_UINT32(known, IHUCarState),

@@ -251,6 +251,7 @@ static void volvo_ihu_init(MachineState *machine)
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
     DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm, *car;
     Chardev *lvds, *subcpu;
+    Object *execution;
     int i;
 
     if (machine->ram_size != IHU_RAM_SIZE) {
@@ -260,6 +261,9 @@ static void volvo_ihu_init(MachineState *machine)
 
     soc = RCAR_H2(object_new(TYPE_RCAR_H2));
     object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
+    execution = object_new(TYPE_IHU_EXECUTION);
+    object_property_add_child(OBJECT(machine), "execution", execution);
+    object_unref(execution);
     object_unref(OBJECT(soc));
     qdev_prop_set_uint32(DEVICE(soc), "num-cpus", machine->smp.cpus);
     lvds = volvo_ihu_connect_serial(soc, 3, "lvds", TYPE_CHARDEV_IHU_LVDS);
@@ -271,6 +275,7 @@ static void volvo_ihu_init(MachineState *machine)
                              machine->audiodev);
     }
     vcm = qdev_new(TYPE_IHU_VCM);
+    object_property_add_child(OBJECT(machine), "vcm", OBJECT(vcm));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(vcm), &error_fatal);
     volvo_ihu_vcm_connect(vcm, &soc->ether.conf);
     qdev_realize(DEVICE(soc), NULL, &error_fatal);

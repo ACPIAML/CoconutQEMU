@@ -26,6 +26,8 @@
 #include "qemu/timer.h"
 #include "trace/trace-root.h"
 
+const CPUDebugHooks *cpu_debug_hooks;
+
 QemuMutex qemu_cpu_list_lock;
 static QemuCond exclusive_cond;
 static QemuCond exclusive_resume;

@@ -12,6 +12,9 @@
  * its first 13 bytes and type 0x70. Both sides also tell all others once per
  * second that they are there.
  *
+ * It also is the car's GPS receiver. It knows the time, but has no position
+ * unless it is given one, in degrees north and east: position=57.7,11.97
+ *
  * The guest has no way to the host or to the internet, unless there is a
  * network backend for that:
  *
@@ -21,6 +24,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qapi/error.h"
 #include "qemu/bswap.h"
 #include "qemu/cutils.h"
@@ -31,6 +35,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "migration/vmstate.h"
+#include "system/rtc.h"
 #include "net/checksum.h"
 #include "net/eth.h"
 #include "net/net.h"
@@ -79,6 +84,7 @@
 #define OP_INTERNET_SOURCE  0x030f
 #define OP_WLAN_MODE        0x0400
 #define OP_WLAN_NETWORKS    0x040d
+#define OP_GNSS_POSITION    0x0902
 #define OP_DOWNLOAD_STATUS  0x0b01
 
 #define WLAN_MODE_CLIENT    1       /* use a network, do not make one */
@@ -86,12 +92,24 @@
 #define WLAN_SIGNAL         60      /* dBm + 100 */
 #define WLAN_SECURITY       5       /* seen in a car, probably WPA2 */
 
+#define GPS_EPOCH           315964800   /* 6 January 1980 */
+#define GPS_LEAP_SECONDS    18          /* since then */
+#define WEEK_SECONDS        (7 * 24 * 60 * 60)
+#define GNSS_NO_FIX         0
+#define GNSS_FIX_3D         3
+#define GNSS_SATELLITES     8           /* any number that is enough */
+#define GNSS_UNKNOWN_COUNT  31
+#define GNSS_UNKNOWN_DOP    255
+#define GNSS_GOOD_DOP       10          /* 1.0 */
+
 struct IHUVCMState {
     SysBusDevice parent_obj;
 
     NetClientState *car;        /* the car's Ethernet */
     NetClientState *outside;    /* the backend, if any */
     char *internet;
+    bool has_position;
+    double latitude, longitude; /* degrees */
     QEMUTimer *timer;
 
     uint8_t guest_mac[ETH_ALEN];
@@ -169,6 +187,66 @@ static void vcm_send_message(IHUVCMState *s, const uint8_t *request,
     vcm_send_udp(s, frame, s->guest_mac, ip, PORT_MESSAGES, MSG_DATA + len);
 }
 
+/* Time and position. The names of the flags are not known */
+static void vcm_put_gnss(IHUVCMState *s, Bits *b)
+{
+    bool fix = s->has_position;
+    int dop = fix ? GNSS_GOOD_DOP : GNSS_UNKNOWN_DOP;
+    struct tm now;
+    int64_t gps;
+    int i, j;
+
+    qemu_get_timedate(&now, 0);
+    gps = mktimegm(&now) - GPS_EPOCH + GPS_LEAP_SECONDS;
+
+    put_bits(b, 2, 0);              /* no extensions, as all the single 0s */
+    put_bits(b, 1, 0);
+    put_bits(b, 7, now.tm_year - 100);
+    put_bits(b, 4, now.tm_mon);     /* from 0, as is the day */
+    put_bits(b, 5, now.tm_mday - 1);
+    put_bits(b, 5, now.tm_hour);
+    put_bits(b, 6, now.tm_min);
+    put_bits(b, 6, MIN(now.tm_sec, 59));
+
+    put_bits(b, 1, 0);
+    put_bits(b, 10, gps / WEEK_SECONDS % 1024);
+    put_bits(b, 30, gps % WEEK_SECONDS * 1000);
+
+    /* 180 degrees are 2^31. The numbers count from the lowest value */
+    put_bits(b, 2, 0);
+    put_bits(b, 32, MIN((s->longitude + 180) / 360 * 0x1p32, UINT32_MAX));
+    put_bits(b, 32, (s->latitude + 90) / 180 * 0x1p31);
+    put_bits(b, 16, 1000);          /* altitude in 0.1 m, from -100 m */
+
+    put_bits(b, 1, 0);
+    put_bits(b, 17, 0);             /* speed over ground */
+    put_bits(b, 17, 0);
+    put_bits(b, 18, 100000);        /* 0: this one can be negative */
+    put_bits(b, 16, 0);             /* heading in 0.01 degrees */
+
+    put_bits(b, 1, 0);
+    put_bits(b, 2, 3);              /* probably: the times are valid, */
+    put_bits(b, 4, fix ? 0xf : 0);  /* and the rest */
+    put_bits(b, 1, 0);
+    put_bits(b, 3, fix ? GNSS_FIX_3D : GNSS_NO_FIX);
+    put_bits(b, 2, 0);
+
+    /* Two systems, with six numbers of satellites that the guest adds up */
+    put_bits(b, 1, 0);
+    for (i = 0; i < 2; i++) {
+        put_bits(b, 1, 0);
+        for (j = 0; j < 6; j++) {
+            put_bits(b, 5, i || j ? GNSS_UNKNOWN_COUNT :
+                     fix ? GNSS_SATELLITES : 0);
+        }
+    }
+    put_bits(b, 1, 0);
+    for (i = 0; i < 4; i++) {
+        put_bits(b, 8, dop);
+    }
+    put_bits(b, 7, 0);              /* no list of satellites */
+}
+
 /* The value of an operation. False if it is not known. */
 static bool vcm_value(IHUVCMState *s, uint16_t operation, uint8_t type,
                       Bits *b)
@@ -212,6 +290,9 @@ static bool vcm_value(IHUVCMState *s, uint16_t operation, uint8_t type,
             put_bits(b, 3, WLAN_SECURITY);
             put_bits(b, 1, 1);
         }
+        return true;
+    case OP_GNSS_POSITION:
+        vcm_put_gnss(s, b);
         return true;
     case OP_DOWNLOAD_STATUS:
         put_bits(b, 1, 0);
@@ -307,6 +388,7 @@ static void vcm_presence(void *opaque)
     msg[MSG_DATA] = NODE_VCM;
     vcm_send_udp(s, frame, broadcast_mac, IP_BROADCAST, PORT_MESSAGES,
                  MSG_DATA + 4);
+    vcm_notify(s, OP_GNSS_POSITION);
     if (++s->networks_timer >= NETWORKS_PERIOD) {
         s->networks_timer = 0;
         vcm_notify(s, OP_WLAN_NETWORKS);
@@ -502,6 +584,33 @@ static const Property vcm_properties[] = {
     DEFINE_PROP_STRING("internet", IHUVCMState, internet),
 };
 
+static char *vcm_get_position(Object *obj, Error **errp)
+{
+    IHUVCMState *s = IHU_VCM(obj);
+
+    return s->has_position ? g_strdup_printf("%.7f,%.7f", s->latitude,
+                                             s->longitude) : g_strdup("");
+}
+
+/* Nothing if the car does not know where it is */
+static void vcm_set_position(Object *obj, const char *value, Error **errp)
+{
+    IHUVCMState *s = IHU_VCM(obj);
+    double latitude = 0, longitude = 0;
+    const char *end;
+
+    if (*value && (qemu_strtod_finite(value, &end, &latitude) ||
+                   *end != ',' ||
+                   qemu_strtod_finite(end + 1, NULL, &longitude) ||
+                   fabs(latitude) > 90 || fabs(longitude) > 180)) {
+        error_setg(errp, "a position is LATITUDE,LONGITUDE in degrees");
+        return;
+    }
+    s->has_position = *value;
+    s->latitude = latitude;
+    s->longitude = longitude;
+}
+
 static void vcm_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -509,6 +618,8 @@ static void vcm_class_init(ObjectClass *klass, const void *data)
     dc->realize = vcm_realize;
     dc->vmsd = &vmstate_vcm;
     device_class_set_props(dc, vcm_properties);
+    object_class_property_add_str(klass, "position", vcm_get_position,
+                                  vcm_set_position);
     RESETTABLE_CLASS(klass)->phases.hold = vcm_reset_hold;
     /* Needs to be wired to the Ethernet controller */
     dc->user_creatable = false;

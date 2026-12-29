@@ -123,6 +123,11 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
                 wp->flags &= ~BP_WATCHPOINT_HIT;
                 continue;
             }
+            if (wp->flags & BP_GDB && cpu_debug_hooks &&
+                cpu_debug_hooks->skip_watchpoint(cpu, wp)) {
+                wp->flags &= ~BP_WATCHPOINT_HIT;
+                continue;
+            }
             cpu->watchpoint_hit = wp;
 
             /* This call also restores vCPU state */

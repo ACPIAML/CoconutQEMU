@@ -298,6 +298,7 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
 {
     CPUBreakpoint *bp;
     bool match_page = false;
+    bool skip;
 
     /*
      * Singlestep overrides breakpoints.
@@ -312,6 +313,8 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
         return false;
     }
 
+    skip = cpu_debug_hooks && cpu_debug_hooks->skip_breakpoint(cpu, pc);
+
     QTAILQ_FOREACH(bp, &cpu->breakpoints, entry) {
         /*
          * If we have an exact pc match, trigger the breakpoint.
@@ -321,7 +324,7 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
             bool match_bp = false;
 
             if (bp->flags & BP_GDB) {
-                match_bp = true;
+                match_bp = !skip;
             } else if (bp->flags & BP_CPU) {
 #ifdef CONFIG_USER_ONLY
                 g_assert_not_reached();
@@ -336,6 +339,7 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
                 cpu->exception_index = EXCP_DEBUG;
                 return true;
             }
+            match_page |= skip;
         } else if (((pc ^ bp->pc) & TARGET_PAGE_MASK) == 0) {
             match_page = true;
         }

@@ -11,6 +11,7 @@
 #include "qemu/module.h"
 #include "qemu/bswap.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
 #include "chardev/char.h"
 #include "hw/arm/volvo_ihu.h"
 #include "hw/core/irq.h"
@@ -54,6 +55,7 @@ static void ihu_chr_reply(Chardev *chr, const uint8_t *buf, int len)
 #define SUBCPU_HEADER       3   /* command, sub-command, address */
 #define SUBCPU_MAX_DATA     40
 #define SUBCPU_QUEUE_LEN    16
+#define SUBCPU_TRAFFIC_MAX  (256 * KiB)     /* characters */
 
 #define SUBCPU_CMD_CALL     0xff
 #define CALL_HEADER         11
@@ -93,6 +95,10 @@ struct IHUSubCPU {
     Notifier powerdown;
     QEMUTimer *power_off;
     bool switching_off;
+
+    /* For the property with this name, and not part of the machine's state */
+    GString *traffic;
+    unsigned int traffic_lost;
 };
 OBJECT_DECLARE_SIMPLE_TYPE(IHUSubCPU, CHARDEV_IHU_SUBCPU)
 
@@ -176,6 +182,47 @@ static const struct {
     /* The guest shuts down: its programs have been told */
     { 0x81, 0x03, 0x83, 1, { 0 } },
 };
+
+/*
+ * Each message is a line: time in ms, direction, command and sub-command, and
+ * data. The direction is '<' from the guest, '>' to it, and '!' if the guest
+ * has refused it.
+ */
+static void ihu_subcpu_record(IHUSubCPU *s, char direction,
+                              const uint8_t *payload, int data_len)
+{
+    int i;
+
+    if (s->traffic->len >= SUBCPU_TRAFFIC_MAX) {
+        s->traffic_lost++;
+        return;
+    }
+    g_string_append_printf(s->traffic, "%" PRId64 " %c %02x%02x ",
+                           qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), direction,
+                           payload[0], payload[1]);
+    for (i = 0; i < data_len; i++) {
+        g_string_append_printf(s->traffic, "%02x", payload[SUBCPU_HEADER + i]);
+    }
+    g_string_append_c(s->traffic, '\n');
+}
+
+/*
+ * What was said since this was last read. A last line can say "lost" and how
+ * many messages there was no room for.
+ */
+static char *ihu_subcpu_get_traffic(Object *obj, Error **errp)
+{
+    IHUSubCPU *s = CHARDEV_IHU_SUBCPU(obj);
+    char *text;
+
+    if (s->traffic_lost) {
+        g_string_append_printf(s->traffic, "lost %u\n", s->traffic_lost);
+        s->traffic_lost = 0;
+    }
+    text = g_strndup(s->traffic->str, s->traffic->len);
+    g_string_truncate(s->traffic, 0);
+    return text;
+}
 
 /* Offer the oldest waiting message to the guest */
 static void ihu_subcpu_kick(IHUSubCPU *s)
@@ -394,6 +441,7 @@ static void ihu_subcpu_message(IHUSubCPU *s)
     }
     qemu_log_mask(LOG_UNIMP, "sub-CPU: request %02x %02x, %d data bytes\n",
                   s->buf[0], s->buf[1], data_len);
+    ihu_subcpu_record(s, '<', s->buf, data_len);
     ihu_chr_reply(chr, (const uint8_t[]) { ACK }, 1);
 
     if (s->buf[0] == SUBCPU_CMD_CALL) {
@@ -443,6 +491,8 @@ static void ihu_subcpu_send(IHUSubCPU *s)
 
 static void ihu_subcpu_byte(IHUSubCPU *s, uint8_t ch)
 {
+    const SubCPUMessage *msg;
+
     switch (s->state) {
     case SUBCPU_WAIT_LENGTH:
         s->len = ch;
@@ -468,6 +518,9 @@ static void ihu_subcpu_byte(IHUSubCPU *s, uint8_t ch)
         }
         break;
     case SUBCPU_SENT_DATA:
+        msg = &s->queue[s->queue_head];
+        ihu_subcpu_record(s, ch == ACK ? '>' : '!', msg->payload,
+                          msg->len - SUBCPU_HEADER);
         /* Whatever the answer is, do not send this one again */
         ihu_subcpu_queue_pop(s);
         s->state = SUBCPU_IDLE;
@@ -498,9 +551,21 @@ static int ihu_subcpu_write(Chardev *chr, const uint8_t *buf, int len)
     return len;
 }
 
+static void ihu_subcpu_init(Object *obj)
+{
+    CHARDEV_IHU_SUBCPU(obj)->traffic = g_string_new(NULL);
+}
+
+static void ihu_subcpu_finalize(Object *obj)
+{
+    g_string_free(CHARDEV_IHU_SUBCPU(obj)->traffic, true);
+}
+
 static void ihu_subcpu_class_init(ObjectClass *klass, const void *data)
 {
     CHARDEV_CLASS(klass)->chr_write = ihu_subcpu_write;
+    object_class_property_add_str(klass, "traffic", ihu_subcpu_get_traffic,
+                                  NULL);
 }
 
 /*
@@ -773,6 +838,8 @@ static const TypeInfo ihu_types[] = {
         .name = TYPE_CHARDEV_IHU_SUBCPU,
         .parent = TYPE_CHARDEV,
         .instance_size = sizeof(IHUSubCPU),
+        .instance_init = ihu_subcpu_init,
+        .instance_finalize = ihu_subcpu_finalize,
         .class_init = ihu_subcpu_class_init,
     }, {
         .name = TYPE_IHU_FPGA,

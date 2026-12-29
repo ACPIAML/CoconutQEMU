@@ -297,7 +297,9 @@ void cpu_handle_guest_debug(CPUState *cpu)
             cpu_single_step(cpu, 0);
         }
     } else {
-        gdb_set_stop_cpu(cpu);
+        if (!cpu_debug_hooks || !cpu_debug_hooks->stopped(cpu)) {
+            gdb_set_stop_cpu(cpu);
+        }
         qemu_system_debug_request();
         cpu->stopped = true;
     }

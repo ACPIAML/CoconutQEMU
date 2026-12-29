@@ -28,6 +28,7 @@ bool volvo_ihu_subcpu_send(Chardev *chr, uint8_t cmd, uint8_t sub,
 
 /* Speed, gear and other signals of the car, sent through the sub-CPU */
 #define TYPE_IHU_CAR        "volvo-ihu-car"
+#define TYPE_IHU_EXECUTION  "volvo-ihu-execution"
 void volvo_ihu_car_connect(DeviceState *dev, Chardev *subcpu);
 void volvo_ihu_car_request(DeviceState *dev, uint8_t cmd, uint8_t sub);
 

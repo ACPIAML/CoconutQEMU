@@ -41,4 +41,19 @@ typedef struct CPUWatchpoint {
     QTAILQ_ENTRY(CPUWatchpoint) entry;
 } CPUWatchpoint;
 
+/*
+ * For a debugger inside QEMU that uses breakpoints with BP_GDB. NULL if there
+ * is none. The first two are called on the thread of the CPU.
+ */
+typedef struct CPUDebugHooks {
+    /* Whether the CPU goes on in spite of a breakpoint at @pc */
+    bool (*skip_breakpoint)(CPUState *cpu, vaddr pc);
+    /* The same for a watchpoint, whose hitaddr and flags are set */
+    bool (*skip_watchpoint)(CPUState *cpu, CPUWatchpoint *watch);
+    /* The CPU has stopped. Returns false if GDB has to know */
+    bool (*stopped)(CPUState *cpu);
+} CPUDebugHooks;
+
+extern const CPUDebugHooks *cpu_debug_hooks;
+
 #endif

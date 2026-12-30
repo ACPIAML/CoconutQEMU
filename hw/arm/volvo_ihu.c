@@ -249,7 +249,7 @@ static void volvo_ihu_init(MachineState *machine)
 {
     RCarH2State *soc;
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-    DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm, *car;
+    DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm, *dim, *car;
     Chardev *lvds, *subcpu;
     Object *execution;
     int i;
@@ -277,7 +277,12 @@ static void volvo_ihu_init(MachineState *machine)
     vcm = qdev_new(TYPE_IHU_VCM);
     object_property_add_child(OBJECT(machine), "vcm", OBJECT(vcm));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(vcm), &error_fatal);
-    volvo_ihu_vcm_connect(vcm, &soc->ether.conf);
+    dim = qdev_new(TYPE_IHU_DIM);
+    object_property_add_child(OBJECT(machine), "dim", OBJECT(dim));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dim), &error_fatal);
+    volvo_ihu_vcm_connect(vcm, &soc->ether.conf, dim);
+    /* So that -vnc can choose one of its two screens */
+    DEVICE(&soc->du)->id = g_strdup("display");
     qdev_realize(DEVICE(soc), NULL, &error_fatal);
     sysbus_create_simple(TYPE_IHU_FPGA, 0x18000000, NULL);
 

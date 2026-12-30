@@ -192,6 +192,11 @@ static void rcar_h2_init(Object *obj)
     }
     object_initialize_child(obj, "ether", &s->ether, TYPE_RCAR_ETHER);
     object_initialize_child(obj, "2dg", &s->g2d, TYPE_RCAR_2DG);
+    object_initialize_child(obj, "vcp3", &s->vcp3, TYPE_RCAR_VCP3);
+    for (i = 0; i < ARRAY_SIZE(s->fdp1); i++) {
+        object_initialize_child(obj, "fdp1[*]", &s->fdp1[i], TYPE_RCAR_FDP1);
+    }
+    object_initialize_child(obj, "vsps", &s->vsps, TYPE_RCAR_VSP1);
     object_initialize_child(obj, "du", &s->du, TYPE_RCAR_DU);
     object_initialize_child(obj, "qspi", &s->qspi, TYPE_RCAR_QSPI);
     for (i = 0; i < RCAR_H2_NUM_I2C; i++) {
@@ -455,6 +460,30 @@ static void rcar_h2_realize(DeviceState *dev, Error **errp)
     }
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->g2d), 0, 0xe6ec0000);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->g2d), 0, rcar_h2_spi(s, 114));
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->vcp3), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->vcp3), 0, 0xfe900000);
+    for (i = 0; i < RCAR_VCP3_CHANNELS * 2; i++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->vcp3), i, rcar_h2_spi(s, 258 + i));
+    }
+
+    for (i = 0; i < ARRAY_SIZE(s->fdp1); i++) {
+        if (!sysbus_realize(SYS_BUS_DEVICE(&s->fdp1[i]), errp)) {
+            return;
+        }
+        sysbus_mmio_map(SYS_BUS_DEVICE(&s->fdp1[i]), 0,
+                        0xfe940000 + i * 0x4000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&s->fdp1[i]), 0,
+                           rcar_h2_spi(s, 262 + i));
+    }
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->vsps), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->vsps), 0, 0xfe928000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->vsps), 0, rcar_h2_spi(s, 267));
 
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->du), errp)) {
         return;

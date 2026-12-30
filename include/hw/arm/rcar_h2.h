@@ -8,6 +8,9 @@
 
 #include "hw/char/rcar_scif.h"
 #include "hw/display/rcar_2dg.h"
+#include "hw/display/rcar_fdp1.h"
+#include "hw/display/rcar_vcp3.h"
+#include "hw/display/rcar_vsp1.h"
 #include "hw/display/rcar_du.h"
 #include "hw/audio/rcar_sound.h"
 #include "hw/dma/rcar_dmac.h"
@@ -58,6 +61,9 @@ struct RCarH2State {
     RCarEtherState ether;
     MemoryRegion apmu_alias;
     RCar2DGState g2d;
+    RCarVCP3State vcp3;
+    RCarFDP1State fdp1[3];
+    RCarVSP1State vsps;
     RCarDUState du;
     RCarQSPIState qspi;
     RCarI2CState i2c[RCAR_H2_NUM_I2C];

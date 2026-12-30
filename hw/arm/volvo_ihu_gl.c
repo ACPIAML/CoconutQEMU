@@ -2855,6 +2855,56 @@ static GuestThread *current_thread(CPUARMState *env)
     return t;
 }
 
+/* Of the display controller, see rcar_du.c */
+#define DU_BASE             0xfeb00000
+#define DU_STATUS           (DU_BASE + 0x08)
+#define DU_STATUS_SECOND(n) (1u << ((n) + 15))
+#define DU_BUFFER(n, i)     (DU_BASE + (n) * 0x100 + 0x20 + (i) * 4)
+#define DU_PLANES           8
+
+/*
+ * The display controller has the addresses of the two buffers of each layer. If
+ * the surface is one of its layers, returns the one that is not shown now.
+ */
+static uint32_t buffer_to_show(const GLSurface *s)
+{
+    AddressSpace *as = &address_space_memory;
+    uint32_t status = 0, buffer[2];
+    int plane, i;
+
+    if (!s || s->pixmap || !s->buffer[0].page) {
+        return 0;
+    }
+    for (plane = 1; plane <= DU_PLANES; plane++) {
+        for (i = 0; i < 2; i++) {
+            hwaddr len = 4, offset;
+            MemoryRegion *mr;
+            bool found;
+
+            buffer[i] = address_space_ldl_le(as, DU_BUFFER(plane, i),
+                                             MEMTXATTRS_UNSPECIFIED, NULL);
+            if (!buffer[i]) {
+                continue;
+            }
+            RCU_READ_LOCK_GUARD();
+            mr = address_space_translate(as, buffer[i], &offset, &len, false,
+                                         MEMTXATTRS_UNSPECIFIED);
+            found = memory_region_is_ram(mr) && s->buffer[0].page[0] &&
+                    (uint8_t *)memory_region_get_ram_ptr(mr) + offset ==
+                    s->buffer[0].page[0] + s->buffer[0].offset;
+            if (!found) {
+                continue;
+            }
+            status = address_space_ldl_le(as, DU_STATUS, MEMTXATTRS_UNSPECIFIED,
+                                          NULL);
+            buffer[!i] = address_space_ldl_le(as, DU_BUFFER(plane, !i),
+                                              MEMTXATTRS_UNSPECIFIED, NULL);
+            return buffer[!(status & DU_STATUS_SECOND(plane))] ?: buffer[i];
+        }
+    }
+    return 0;
+}
+
 static void ihu_gl_trap(CPUARMState *env, const ARMCPRegInfo *ri,
                         uint64_t value)
 {
@@ -2894,6 +2944,9 @@ static void ihu_gl_trap(CPUARMState *env, const ARMCPRegInfo *ri,
         free_client_arrays(&init);
         g_free(init.blob);
         env->regs[0] = init.ret;
+        if (hook->prep == p_eglSwapBuffers) {
+            env->regs[1] = 0;
+        }
         return;
     }
     init.ctx = t->ctx;
@@ -2919,6 +2972,10 @@ static void ihu_gl_trap(CPUARMState *env, const ARMCPRegInfo *ri,
     }
     g_free(init.blob);
     env->regs[0] = init.ret;
+    if (hook->prep == p_eglSwapBuffers) {
+        /* For the code in agent/swap.s of Coconut */
+        env->regs[1] = buffer_to_show(t->surf);
+    }
 }
 
 /* Hooking the libraries */
@@ -3265,6 +3322,61 @@ static void write_agent(const Image *im, const Module *m, const GArray *exports,
     }
 }
 
+/*
+ * The driver for the graphics processor tells the display driver, DTD.dll, when
+ * a frame is finished. That shows the buffer, and also the layers that programs
+ * want to appear or disappear together with it, such as videos. The code in the
+ * place of IMGeglSwapBuffers does that too.
+ */
+static void write_swap(const Image *im, const Module *m, const GArray *exports,
+                       uint32_t dir)
+{
+    static const uint32_t swap_code[] = {
+#include "volvo_ihu_gl_swap.h.inc"
+    };
+    static const char * const functions[] = {
+        "CreateFileW", "DeviceIoControl", "CloseHandle",
+    };
+    static const char device[] = "DTD1:";
+    uint32_t code[ARRAY_SIZE(swap_code) + ARRAY_SIZE(functions) +
+                  sizeof(device) / 2];
+    unsigned words = ARRAY_SIZE(swap_code), hook, i;
+    ExportSearch s = { .dir = dir };
+
+    if (!dir || !find_library(im, "coredll.dll", &s.module)) {
+        warn_report("ihu-gl: no coredll.dll found in RAM");
+        return;
+    }
+    hook = find_hook("IMGeglSwapBuffers");
+    memcpy(code, swap_code, sizeof(swap_code));
+    code[0] = STUB_MOVW(hook);
+    for (i = 0; i < ARRAY_SIZE(functions); i++) {
+        code[words] = find_export(&s, functions[i]);
+        if (!code[words++]) {
+            warn_report("ihu-gl: the guest has no %s", functions[i]);
+            return;
+        }
+    }
+    for (i = 0; i < sizeof(device); i += 2) {
+        code[words++] = device[i] | (uint32_t)device[i + 1] << 16;
+    }
+    for (i = 0; i < words; i++) {
+        code[i] = cpu_to_le32(code[i]);
+    }
+    for (i = 0; i + 1 < exports->len; i++) {
+        const Export *e = &g_array_index(exports, Export, i);
+
+        if (strcmp(e->name, "IMGeglSwapBuffers")) {
+            continue;
+        }
+        if (e->rva + sizeof(code) > e[1].rva) {
+            warn_report("ihu-gl: no room for the code that shows layers");
+            return;
+        }
+        phys_write(m->text + e->rva - m->rva, code, sizeof(code));
+    }
+}
+
 static void hook_exports(const Module *m, const GArray *exports)
 {
     uint32_t i;
@@ -3388,6 +3500,8 @@ bool volvo_ihu_gl_hook(hwaddr ram, uint64_t size)
     if (egl_exports && gles_exports && write_extras(&egl, egl_exports)) {
         hook_exports(&egl, egl_exports);
         hook_exports(&gles, gles_exports);
+        write_swap(&im, &egl, egl_exports,
+                   export_directory(&im, "coredll.dll"));
         write_agent(&im, &egl, egl_exports,
                     export_directory(&im, "coredll.dll"));
         info_report("ihu-gl: OpenGL ES goes to the host (image at 0x%" PRIx64

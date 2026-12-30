@@ -107,6 +107,7 @@ struct IHUVCMState {
 
     NetClientState *car;        /* the car's Ethernet */
     NetClientState *outside;    /* the backend, if any */
+    DeviceState *dim;           /* also on the car's Ethernet */
     char *internet;
     bool has_position;
     double latitude, longitude; /* degrees */
@@ -402,20 +403,31 @@ static bool vcm_is_arp_request(const uint8_t *data, size_t size)
            lduw_be_p(data + ETH_HLEN + 6) == ARP_OP_REQUEST;
 }
 
-/* Say that the address that is asked for is here */
-static void vcm_arp_reply(NetClientState *nc, const uint8_t *data)
+static void vcm_send_arp_reply(NetClientState *nc, const uint8_t *data,
+                               const uint8_t *mac)
 {
     const uint8_t *arp = data + ETH_HLEN;
     uint8_t frame[ETH_ZLEN] = { 0 };
 
     memcpy(frame, arp + 8, ETH_ALEN);
-    memcpy(frame + ETH_ALEN, vcm_mac, ETH_ALEN);
+    memcpy(frame + ETH_ALEN, mac, ETH_ALEN);
     memcpy(frame + 12, data + 12, 2 + 6);       /* same kinds of address */
     stw_be_p(frame + ETH_HLEN + 6, ARP_OP_REPLY);
-    memcpy(frame + ETH_HLEN + 8, vcm_mac, ETH_ALEN);
+    memcpy(frame + ETH_HLEN + 8, mac, ETH_ALEN);
     memcpy(frame + ETH_HLEN + 14, arp + 24, 4);
     memcpy(frame + ETH_HLEN + 18, arp + 8, 10);
     qemu_send_packet(nc, frame, sizeof(frame));
+}
+
+bool volvo_ihu_arp_reply(NetClientState *nc, const uint8_t *data, size_t size,
+                         uint32_t ip, const uint8_t *mac)
+{
+    if (!vcm_is_arp_request(data, size) ||
+        ldl_be_p(data + ETH_HLEN + 24) != ip) {
+        return false;
+    }
+    vcm_send_arp_reply(nc, data, mac);
+    return true;
 }
 
 /* Give a packet a new address and correct its checksums */
@@ -442,12 +454,9 @@ static ssize_t vcm_car_receive(NetClientState *nc, const uint8_t *data,
     uint16_t port, len;
     uint8_t proto;
 
-    if (vcm_is_arp_request(data, size) &&
-        ldl_be_p(data + ETH_HLEN + 24) == IP_VCM) {
-        vcm_arp_reply(s->car, data);
-        return size;
-    }
-    if (!vcm_is_ip(data, size)) {
+    if (volvo_ihu_arp_reply(s->car, data, size, IP_VCM, vcm_mac) ||
+        volvo_ihu_dim_receive(s->dim, data, size) ||
+        !vcm_is_ip(data, size)) {
         return size;
     }
     proto = data[ETH_HLEN + 9];
@@ -492,7 +501,7 @@ static ssize_t vcm_outside_receive(NetClientState *nc, const uint8_t *data,
     uint8_t frame[MAX_FRAME];
 
     if (vcm_is_arp_request(data, size)) {
-        vcm_arp_reply(s->outside, data);
+        vcm_send_arp_reply(s->outside, data, vcm_mac);
     } else if (vcm_is_ip(data, size) && vcm_online(s)) {
         memcpy(frame, data, size);
         memcpy(frame, s->guest_mac, ETH_ALEN);
@@ -526,8 +535,10 @@ static NetClientState *vcm_new_client(IHUVCMState *s, NetClientInfo *info,
     return nc;
 }
 
-void volvo_ihu_vcm_connect(DeviceState *dev, NICConf *conf)
+void volvo_ihu_vcm_connect(DeviceState *dev, NICConf *conf, DeviceState *dim)
 {
+    IHU_VCM(dev)->dim = dim;
+    volvo_ihu_dim_connect(dim, IHU_VCM(dev)->car);
     conf->peers.ncs[0] = IHU_VCM(dev)->car;
     conf->peers.queues = 1;
 }

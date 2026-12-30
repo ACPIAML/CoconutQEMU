@@ -32,11 +32,19 @@ bool volvo_ihu_subcpu_send(Chardev *chr, uint8_t cmd, uint8_t sub,
 void volvo_ihu_car_connect(DeviceState *dev, Chardev *subcpu);
 void volvo_ihu_car_request(DeviceState *dev, uint8_t cmd, uint8_t sub);
 
-/* Plays short sounds that the guest asks for by number */
 /* The car's Ethernet, with the module for mobile data at the other end */
 #define TYPE_IHU_VCM        "volvo-ihu-vcm"
-void volvo_ihu_vcm_connect(DeviceState *dev, NICConf *conf);
+void volvo_ihu_vcm_connect(DeviceState *dev, NICConf *conf, DeviceState *dim);
+/* If a frame asks for the address of ip, tell it. Returns whether it did. */
+bool volvo_ihu_arp_reply(NetClientState *nc, const uint8_t *data, size_t size,
+                         uint32_t ip, const uint8_t *mac);
 
+/* The driver display, on the same network */
+#define TYPE_IHU_DIM        "volvo-ihu-dim"
+void volvo_ihu_dim_connect(DeviceState *dev, NetClientState *nc);
+bool volvo_ihu_dim_receive(DeviceState *dev, const uint8_t *data, size_t size);
+
+/* Plays short sounds that the guest asks for by number */
 #define TYPE_IHU_DSP        "volvo-ihu-dsp"
 void volvo_ihu_dsp_sound(DeviceState *dev, unsigned number);
 void volvo_ihu_dsp_read_emmc(DeviceState *dev, BlockBackend *blk);

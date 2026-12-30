@@ -571,7 +571,9 @@ static void ihu_subcpu_class_init(ObjectClass *klass, const void *data)
 /*
  * FPGA on the external bus. Registers read back what was written, apart from
  * a serial port to another chip: a frame is written to 0xd30 (bit 15: write,
- * bits 14-8: register, bits 7-0: data) and its answer is read from 0xd20.
+ * bits 14-8: register, bits 7-0: data) and its answer is read from 0xd20. That
+ * is the INAP375T, which sends picture and network to the driver display. Its
+ * link is always up.
  *
  * There is also a 16550 at 0x400, one register every two bytes. Nothing is
  * connected to it. Its driver serves interrupts until none is pending, so the
@@ -589,6 +591,9 @@ static void ihu_subcpu_class_init(ObjectClass *klass, const void *data)
 #define   SPI_RX_READY      1
 #define FPGA_SPI_RX     0xd20
 #define FPGA_SPI_TX     0xd30
+#define INAP_LINK       0x4a
+#define INAP_STATUS     0x50
+#define   INAP_OK           0x02    /* in both */
 
 struct IHUFPGAState {
     SysBusDevice parent_obj;
@@ -631,6 +636,9 @@ static void ihu_fpga_write(void *opaque, hwaddr offset, uint64_t value,
 
     if (offset == FPGA_SPI_TX) {
         s->spi_rx = s->spi_regs[reg];
+        if (reg == INAP_LINK || reg == INAP_STATUS) {
+            s->spi_rx |= INAP_OK;
+        }
         if (value & 0x8000) {
             s->spi_regs[reg] = value;
         }

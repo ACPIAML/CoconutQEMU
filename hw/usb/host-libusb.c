@@ -98,6 +98,7 @@ struct USBHostDevice {
     bool                             allow_one_guest_reset;
     bool                             allow_all_guest_resets;
     bool                             suppress_remote_wake;
+    bool                             usbdk;
 
     /* state */
     QTAILQ_ENTRY(USBHostDevice)      next;
@@ -160,6 +161,7 @@ static QTAILQ_HEAD(, USBHostDevice) hostdevs =
     QTAILQ_HEAD_INITIALIZER(hostdevs);
 
 static void usb_host_auto_check(void *unused);
+static void usb_host_expect_return(void);
 static void usb_host_release_interfaces(USBHostDevice *s);
 static void usb_host_nodev(USBHostDevice *s);
 static void usb_host_detach_kernel(USBHostDevice *s);
@@ -172,6 +174,9 @@ static void usb_host_attach_kernel(USBHostDevice *s);
 #endif
 
 /* ------------------------------------------------------------------------ */
+
+/* Android Open Accessory: the phone turns into another device */
+#define AOA_START_ACCESSORY  (VendorDeviceOutRequest | 53)
 
 #define CONTROL_TIMEOUT  10000        /* 10 sec    */
 #define BULK_TIMEOUT         0        /* unlimited */
@@ -262,28 +267,121 @@ static void usb_host_del_fd(int fd, void *user_data)
 
 #else
 
-static QEMUTimer *poll_timer;
-static uint32_t request_count;
+/*
+ * libusb has no pollable handles on Windows, so a thread waits for the
+ * transfers.  It must not touch any device state: it only queues what has
+ * completed, and the main loop calls the completion functions.
+ */
+typedef struct USBHostDone {
+    struct libusb_transfer           *xfer;
+    libusb_transfer_cb_fn            complete;
+    QSIMPLEQ_ENTRY(USBHostDone)      next;
+} USBHostDone;
 
-static void usb_host_timer_kick(void)
+static QSIMPLEQ_HEAD(, USBHostDone) done_list =
+    QSIMPLEQ_HEAD_INITIALIZER(done_list);
+static QemuMutex done_lock;
+static QEMUBH *done_bh;
+
+static void usb_host_done_add(struct libusb_transfer *xfer,
+                              libusb_transfer_cb_fn complete)
 {
-    int64_t delay_ns;
+    USBHostDone *done = g_new0(USBHostDone, 1);
 
-    delay_ns = request_count
-        ? (NANOSECONDS_PER_SECOND / 100)  /* 10 ms interval with active req */
-        : (NANOSECONDS_PER_SECOND);       /* 1 sec interval otherwise */
-    timer_mod(poll_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+    done->xfer = xfer;
+    done->complete = complete;
+    qemu_mutex_lock(&done_lock);
+    QSIMPLEQ_INSERT_TAIL(&done_list, done, next);
+    qemu_mutex_unlock(&done_lock);
+    qemu_bh_schedule(done_bh);
 }
 
-static void usb_host_timer(void *opaque)
+static void usb_host_done_run(void *opaque)
 {
-    struct timeval tv = { 0, 0 };
+    USBHostDone *done;
 
-    libusb_handle_events_timeout(ctx, &tv);
-    usb_host_timer_kick();
+    for (;;) {
+        qemu_mutex_lock(&done_lock);
+        done = QSIMPLEQ_FIRST(&done_list);
+        if (done) {
+            QSIMPLEQ_REMOVE_HEAD(&done_list, next);
+        }
+        qemu_mutex_unlock(&done_lock);
+        if (!done) {
+            return;
+        }
+        done->complete(done->xfer);
+        g_free(done);
+    }
+}
+
+static void *usb_host_event_thread(void *opaque)
+{
+    for (;;) {
+        struct timeval tv = { 60, 0 };
+        int rc = libusb_handle_events_timeout(opaque, &tv);
+
+        if (rc != 0 && rc != LIBUSB_ERROR_INTERRUPTED) {
+            g_usleep(10000);
+        }
+    }
+    return NULL;
+}
+
+static void usb_host_start_events(libusb_context *c)
+{
+    QemuThread thread;
+
+    qemu_thread_create(&thread, "libusb", usb_host_event_thread, c,
+                       QEMU_THREAD_DETACHED);
+}
+
+/*
+ * UsbDk gives access to any device, without replacing its driver.  But it
+ * makes the device reconnect, which some phones answer by disconnecting once
+ * more, and then UsbDk has lost them.  So devices with the WinUSB driver can
+ * be used without it, and there is one context for each way.
+ */
+static libusb_context *usbdk_ctx;
+
+static void usb_host_init_usbdk(void)
+{
+    if (libusb_init(&usbdk_ctx) != 0) {
+        usbdk_ctx = NULL;
+        return;
+    }
+    if (libusb_set_option(usbdk_ctx, LIBUSB_OPTION_USE_USBDK) != 0) {
+        trace_usb_host_no_usbdk();
+        libusb_exit(usbdk_ctx);
+        usbdk_ctx = NULL;
+        return;
+    }
+    libusb_set_option(usbdk_ctx, LIBUSB_OPTION_LOG_LEVEL, loglevel);
+    usb_host_start_events(usbdk_ctx);
 }
 
 #endif /* !CONFIG_WIN32 */
+
+static libusb_context *usb_host_ctx(USBHostDevice *s)
+{
+#ifdef CONFIG_WIN32
+    if (s->usbdk && usbdk_ctx) {
+        return usbdk_ctx;
+    }
+#endif
+    return ctx;
+}
+
+/* Called by libusb for every transfer */
+static void usb_host_complete(struct libusb_transfer *xfer,
+                              libusb_transfer_cb_fn complete)
+{
+#ifdef CONFIG_WIN32
+    usb_host_done_add(xfer, complete);
+#else
+    complete(xfer);
+#endif
+}
 
 static int usb_host_init(void)
 {
@@ -305,8 +403,10 @@ static int usb_host_init(void)
     libusb_set_debug(ctx, loglevel);
 #endif
 #ifdef CONFIG_WIN32
-    poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, usb_host_timer, NULL);
-    usb_host_timer_kick();
+    qemu_mutex_init(&done_lock);
+    done_bh = qemu_bh_new(usb_host_done_run, NULL);
+    usb_host_start_events(ctx);
+    usb_host_init_usbdk();
 #else
     libusb_set_pollfd_notifiers(ctx, usb_host_add_fd,
                                 usb_host_del_fd,
@@ -394,18 +494,11 @@ static USBHostRequest *usb_host_req_alloc(USBHostDevice *s, USBPacket *p,
         r->buffer = g_malloc(bufsize);
     }
     QTAILQ_INSERT_TAIL(&s->requests, r, next);
-#ifdef CONFIG_WIN32
-    request_count++;
-    usb_host_timer_kick();
-#endif
     return r;
 }
 
 static void usb_host_req_free(USBHostRequest *r)
 {
-#ifdef CONFIG_WIN32
-    request_count--;
-#endif
     QTAILQ_REMOVE(&r->host->requests, r, next);
     libusb_free_transfer(r->xfer);
     g_free(r->buffer);
@@ -424,7 +517,8 @@ static USBHostRequest *usb_host_req_find(USBHostDevice *s, USBPacket *p)
     return NULL;
 }
 
-static void LIBUSB_CALL usb_host_req_complete_ctrl(struct libusb_transfer *xfer)
+static void LIBUSB_CALL
+usb_host_req_do_complete_ctrl(struct libusb_transfer *xfer)
 {
     USBHostRequest *r = xfer->user_data;
     USBHostDevice  *s = r->host;
@@ -474,7 +568,8 @@ out:
     }
 }
 
-static void LIBUSB_CALL usb_host_req_complete_data(struct libusb_transfer *xfer)
+static void LIBUSB_CALL
+usb_host_req_do_complete_data(struct libusb_transfer *xfer)
 {
     USBHostRequest *r = xfer->user_data;
     USBHostDevice  *s = r->host;
@@ -503,6 +598,16 @@ out:
     }
 }
 
+static void LIBUSB_CALL usb_host_req_complete_ctrl(struct libusb_transfer *xfer)
+{
+    usb_host_complete(xfer, usb_host_req_do_complete_ctrl);
+}
+
+static void LIBUSB_CALL usb_host_req_complete_data(struct libusb_transfer *xfer)
+{
+    usb_host_complete(xfer, usb_host_req_do_complete_data);
+}
+
 static void usb_host_req_abort(USBHostRequest *r)
 {
     USBHostDevice  *s = r->host;
@@ -526,7 +631,7 @@ static void usb_host_req_abort(USBHostRequest *r)
 /* ------------------------------------------------------------------------ */
 
 static void LIBUSB_CALL
-usb_host_req_complete_iso(struct libusb_transfer *transfer)
+usb_host_req_do_complete_iso(struct libusb_transfer *transfer)
 {
     USBHostIsoXfer *xfer = transfer->user_data;
 
@@ -548,6 +653,11 @@ usb_host_req_complete_iso(struct libusb_transfer *transfer)
     } else {
         QTAILQ_INSERT_TAIL(&xfer->ring->unused, xfer, next);
     }
+}
+
+static void LIBUSB_CALL usb_host_req_complete_iso(struct libusb_transfer *xfer)
+{
+    usb_host_complete(xfer, usb_host_req_do_complete_iso);
 }
 
 static USBHostIsoRing *usb_host_iso_alloc(USBHostDevice *s, USBEndpoint *ep)
@@ -1103,7 +1213,10 @@ static void usb_host_abort_xfers(USBHostDevice *s)
         struct timeval tv;
         memset(&tv, 0, sizeof(tv));
         tv.tv_usec = 2500;
-        libusb_handle_events_timeout(ctx, &tv);
+        libusb_handle_events_timeout(usb_host_ctx(s), &tv);
+#ifdef CONFIG_WIN32
+        usb_host_done_run(NULL);
+#endif
         if (--limit == 0) {
             /*
              * Don't wait forever for libusb calling the complete
@@ -1161,6 +1274,7 @@ static void usb_host_nodev_bh(void *opaque)
 
 static void usb_host_nodev(USBHostDevice *s)
 {
+    usb_host_expect_return();
     if (!s->bh_nodev) {
         s->bh_nodev = qemu_bh_new_guarded(usb_host_nodev_bh, s,
                                           &DEVICE(s)->mem_reentrancy_guard);
@@ -1181,13 +1295,13 @@ static void usb_host_exit_notifier(struct Notifier *n, void *data)
     }
 }
 
-static libusb_device *usb_host_find_ref(int bus, int addr)
+static libusb_device *usb_host_find_ref(libusb_context *c, int bus, int addr)
 {
     libusb_device **devs = NULL;
     libusb_device *ret = NULL;
     int i, n;
 
-    n = libusb_get_device_list(ctx, &devs);
+    n = libusb_get_device_list(c, &devs);
     for (i = 0; i < n; i++) {
         if (libusb_get_bus_number(devs[i]) == bus &&
             libusb_get_device_address(devs[i]) == addr) {
@@ -1247,7 +1361,7 @@ static void usb_host_realize(USBDevice *udev, Error **errp)
         !s->match.vendor_id &&
         !s->match.product_id &&
         !s->match.port) {
-        ldev = usb_host_find_ref(s->match.bus_num,
+        ldev = usb_host_find_ref(usb_host_ctx(s), s->match.bus_num,
                                  s->match.addr);
         if (!ldev) {
             error_setg(errp, "failed to find host usb device %d:%d",
@@ -1334,6 +1448,9 @@ static void usb_host_detach_kernel(USBHostDevice *s)
     }
     for (i = 0; i < USB_MAX_INTERFACES; i++) {
         rc = libusb_kernel_driver_active(s->dh, i);
+        if (rc == LIBUSB_ERROR_NOT_SUPPORTED) {
+            break;              /* nothing to detach on this system */
+        }
         usb_host_libusb_error("libusb_kernel_driver_active", rc);
         if (rc != 1) {
             if (rc == 0) {
@@ -1526,6 +1643,10 @@ static void usb_host_handle_control(USBDevice *udev, USBPacket *p,
             trace_usb_host_req_emulated(s->bus_num, s->addr, p, p->status);
             return;
         }
+    }
+
+    if (request == AOA_START_ACCESSORY) {
+        usb_host_expect_return();
     }
 
     r = usb_host_req_alloc(s, p, (request >> 8) & USB_DIR_IN, length + 8);
@@ -1819,6 +1940,9 @@ static const Property usb_host_dev_properties[] = {
                     USB_HOST_OPT_PIPELINE, true),
     DEFINE_PROP_BOOL("suppress-remote-wake", USBHostDevice,
                      suppress_remote_wake, true),
+#ifdef CONFIG_WIN32
+    DEFINE_PROP_BOOL("usbdk", USBHostDevice, usbdk, true),
+#endif
 };
 
 static void usb_host_class_initfn(ObjectClass *klass, const void *data)
@@ -1864,7 +1988,12 @@ type_init(usb_host_register_types)
 
 /* ------------------------------------------------------------------------ */
 
+#define AUTO_CHECK_MS        2000
+#define AUTO_CHECK_FAST_MS   100
+#define AUTO_CHECK_FAST_FOR  10000
+
 static QEMUTimer *usb_auto_timer;
+static int64_t usb_auto_fast_until;
 static VMChangeStateEntry *usb_vmstate;
 
 static void usb_host_vm_state(void *unused, bool running, RunState state)
@@ -1874,7 +2003,26 @@ static void usb_host_vm_state(void *unused, bool running, RunState state)
     }
 }
 
-static void usb_host_auto_check(void *unused)
+static bool usb_host_auto_fast(void)
+{
+    return qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < usb_auto_fast_until;
+}
+
+/*
+ * A device can come back as another one, and a guest may not wait long for it:
+ * a car can give an Android phone only two seconds.
+ */
+static void usb_host_expect_return(void)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    usb_auto_fast_until = now + AUTO_CHECK_FAST_FOR;
+    if (usb_auto_timer) {
+        timer_mod(usb_auto_timer, now + AUTO_CHECK_FAST_MS);
+    }
+}
+
+static void usb_host_auto_open(libusb_context *c)
 {
     struct USBHostDevice *s;
     struct USBAutoFilter *f;
@@ -1882,62 +2030,82 @@ static void usb_host_auto_check(void *unused)
     struct libusb_device_descriptor ddesc;
     int i, n;
 
+    n = libusb_get_device_list(c, &devs);
+    for (i = 0; i < n; i++) {
+        if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
+            continue;
+        }
+        if (ddesc.bDeviceClass == LIBUSB_CLASS_HUB) {
+            continue;
+        }
+        QTAILQ_FOREACH(s, &hostdevs, next) {
+            f = &s->match;
+            if (usb_host_ctx(s) != c) {
+                continue;
+            }
+            if (f->bus_num > 0 &&
+                f->bus_num != libusb_get_bus_number(devs[i])) {
+                continue;
+            }
+            if (f->addr > 0 &&
+                f->addr != libusb_get_device_address(devs[i])) {
+                continue;
+            }
+            if (f->port != NULL) {
+                char port[16] = "-";
+                usb_host_get_port(devs[i], port, sizeof(port));
+                if (strcmp(f->port, port) != 0) {
+                    continue;
+                }
+            }
+            if (f->vendor_id > 0 &&
+                f->vendor_id != ddesc.idVendor) {
+                continue;
+            }
+            if (f->product_id > 0 &&
+                f->product_id != ddesc.idProduct) {
+                continue;
+            }
+
+            /* We got a match */
+            s->seen++;
+            if (s->dh != NULL) {
+                if (f->port != NULL && s->dev != devs[i]) {
+                    /* Another device is on this port now */
+                    usb_host_nodev(s);
+                }
+                continue;
+            }
+            /* The host may still be looking for its driver */
+            if (s->errcount >= 3 && !usb_host_auto_fast()) {
+                continue;
+            }
+            if (usb_host_open(s, devs[i], 0) < 0) {
+                s->errcount++;
+                continue;
+            }
+            s->errcount = 0;
+            break;
+        }
+    }
+    libusb_free_device_list(devs, 1);
+}
+
+static void usb_host_auto_check(void *unused)
+{
+    struct USBHostDevice *s;
+
     if (usb_host_init() != 0) {
         return;
     }
 
     if (runstate_is_running()) {
-        n = libusb_get_device_list(ctx, &devs);
-        for (i = 0; i < n; i++) {
-            if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
-                continue;
-            }
-            if (ddesc.bDeviceClass == LIBUSB_CLASS_HUB) {
-                continue;
-            }
-            QTAILQ_FOREACH(s, &hostdevs, next) {
-                f = &s->match;
-                if (f->bus_num > 0 &&
-                    f->bus_num != libusb_get_bus_number(devs[i])) {
-                    continue;
-                }
-                if (f->addr > 0 &&
-                    f->addr != libusb_get_device_address(devs[i])) {
-                    continue;
-                }
-                if (f->port != NULL) {
-                    char port[16] = "-";
-                    usb_host_get_port(devs[i], port, sizeof(port));
-                    if (strcmp(f->port, port) != 0) {
-                        continue;
-                    }
-                }
-                if (f->vendor_id > 0 &&
-                    f->vendor_id != ddesc.idVendor) {
-                    continue;
-                }
-                if (f->product_id > 0 &&
-                    f->product_id != ddesc.idProduct) {
-                    continue;
-                }
-
-                /* We got a match */
-                s->seen++;
-                if (s->errcount >= 3) {
-                    continue;
-                }
-                if (s->dh != NULL) {
-                    continue;
-                }
-                if (usb_host_open(s, devs[i], 0) < 0) {
-                    s->errcount++;
-                    continue;
-                }
-                s->errcount = 0;
-                break;
-            }
+        usb_host_auto_open(ctx);
+#ifdef CONFIG_WIN32
+        if (usbdk_ctx) {
+            usb_host_auto_open(usbdk_ctx);
         }
-        libusb_free_device_list(devs, 1);
+#endif
 
         QTAILQ_FOREACH(s, &hostdevs, next) {
             if (s->seen == 0) {
@@ -1960,22 +2128,20 @@ static void usb_host_auto_check(void *unused)
         }
         trace_usb_host_auto_scan_enabled();
     }
-    timer_mod(usb_auto_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2000);
+    timer_mod(usb_auto_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+              (usb_host_auto_fast() ? AUTO_CHECK_FAST_MS : AUTO_CHECK_MS));
 }
 
 #ifdef CONFIG_HMP
-void hmp_info_usbhost(MonitorHMP *hmp, const QDict *qdict)
+static void usb_host_print_list(MonitorHMP *hmp, libusb_context *c,
+                                const char *way)
 {
     libusb_device **devs = NULL;
     struct libusb_device_descriptor ddesc;
     char port[16];
     int i, n;
 
-    if (usb_host_init() != 0) {
-        return;
-    }
-
-    n = libusb_get_device_list(ctx, &devs);
+    n = libusb_get_device_list(c, &devs);
     for (i = 0; i < n; i++) {
         if (libusb_get_device_descriptor(devs[i], &ddesc) != 0) {
             continue;
@@ -1984,14 +2150,19 @@ void hmp_info_usbhost(MonitorHMP *hmp, const QDict *qdict)
             continue;
         }
         usb_host_get_port(devs[i], port, sizeof(port));
-        monitor_hmp_printf(hmp, "  Bus %d, Addr %d, Port %s, Speed %s Mb/s\n",
+        monitor_hmp_printf(hmp, "  Bus %d, Addr %d, Port %s, Speed %s Mb/s%s\n",
                            libusb_get_bus_number(devs[i]),
                            libusb_get_device_address(devs[i]),
                            port,
-                           speed_name[libusb_get_device_speed(devs[i])]);
+                           speed_name[libusb_get_device_speed(devs[i])], way);
         monitor_hmp_printf(hmp, "    Class %02x:", ddesc.bDeviceClass);
         monitor_hmp_printf(hmp, " USB device %04x:%04x",
                            ddesc.idVendor, ddesc.idProduct);
+#ifndef CONFIG_WIN32
+        /*
+         * Not on Windows: with UsbDk, opening a device takes it away from
+         * Windows, which would also disconnect the keyboard for a moment.
+         */
         if (ddesc.iProduct) {
             libusb_device_handle *handle;
             if (libusb_open(devs[i], &handle) == 0) {
@@ -2003,8 +2174,22 @@ void hmp_info_usbhost(MonitorHMP *hmp, const QDict *qdict)
                 monitor_hmp_printf(hmp, ", %s", name);
             }
         }
+#endif
         monitor_hmp_printf(hmp, "\n");
     }
     libusb_free_device_list(devs, 1);
+}
+
+void hmp_info_usbhost(MonitorHMP *hmp, const QDict *qdict)
+{
+    if (usb_host_init() != 0) {
+        return;
+    }
+    usb_host_print_list(hmp, ctx, "");
+#ifdef CONFIG_WIN32
+    if (usbdk_ctx) {
+        usb_host_print_list(hmp, usbdk_ctx, ", UsbDk");
+    }
+#endif
 }
 #endif

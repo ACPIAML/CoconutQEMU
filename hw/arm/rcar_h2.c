@@ -198,6 +198,7 @@ static void rcar_h2_init(Object *obj)
     }
     object_initialize_child(obj, "vsps", &s->vsps, TYPE_RCAR_VSP1);
     object_initialize_child(obj, "du", &s->du, TYPE_RCAR_DU);
+    object_initialize_child(obj, "vin", &s->vin, TYPE_RCAR_VIN);
     object_initialize_child(obj, "qspi", &s->qspi, TYPE_RCAR_QSPI);
     for (i = 0; i < RCAR_H2_NUM_I2C; i++) {
         object_initialize_child(obj, "i2c[*]", &s->i2c[i], TYPE_RCAR_I2C);
@@ -485,6 +486,14 @@ static void rcar_h2_realize(DeviceState *dev, Error **errp)
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->vsps), 0, 0xfe928000);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->vsps), 0, rcar_h2_spi(s, 267));
 
+    /* The first of four. The others are not used */
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->vin), errp)) {
+        return;
+    }
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->vin), 0, 0xe6ef0000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->vin), 0, rcar_h2_spi(s, 188));
+
+    s->du.vin = &s->vin;
     if (!sysbus_realize(SYS_BUS_DEVICE(&s->du), errp)) {
         return;
     }

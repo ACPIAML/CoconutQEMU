@@ -249,7 +249,8 @@ static void volvo_ihu_init(MachineState *machine)
 {
     RCarH2State *soc;
     DriveInfo *dinfo = drive_get(IF_MTD, 0, 0);
-    DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm, *dim, *car;
+    DeviceState *flash, *mbox, *display, *dsp, *debug, *vcm, *dim, *car,
+                *camera;
     Chardev *lvds, *subcpu;
     Object *execution;
     int i;
@@ -315,9 +316,14 @@ static void volvo_ihu_init(MachineState *machine)
                                     volvo_ihu_subcpu_home_button(subcpu));
         car = qdev_new(TYPE_IHU_CAR);
         object_property_add_child(OBJECT(machine), "car", OBJECT(car));
-        volvo_ihu_car_connect(car, subcpu);
+        camera = qdev_new(TYPE_IHU_CAMERA);
+        object_property_add_child(OBJECT(machine), "camera", OBJECT(camera));
+        volvo_ihu_camera_connect(camera, subcpu);
+        qdev_realize_and_unref(camera, NULL, &error_fatal);
+        rcar_vin_connect(&soc->vin, volvo_ihu_camera_picture, camera);
+        volvo_ihu_car_connect(car, subcpu, camera);
         qdev_realize_and_unref(car, NULL, &error_fatal);
-        volvo_ihu_subcpu_set_car(subcpu, car);
+        volvo_ihu_subcpu_set_car(subcpu, car, camera);
     }
 
     /* Covers parts of the on-chip RAMs */

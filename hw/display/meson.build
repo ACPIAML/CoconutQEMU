@@ -146,6 +146,6 @@ endif
 system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
 system_ss.add(when: 'CONFIG_RCAR_H2', if_true: files(
   'rcar_2dg.c', 'rcar_du.c', 'rcar_fdp1.c', 'rcar_vcp3.c',
-  'rcar_vcp3_h264.c', 'rcar_vsp1.c', 'h264.c'))
+  'rcar_vcp3_h264.c', 'rcar_vin.c', 'rcar_vsp1.c', 'h264.c'))
 
 modules += { 'hw-display': hw_display_modules }

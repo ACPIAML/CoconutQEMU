@@ -57,6 +57,7 @@
 #define   PMR_DC        (1u << 7)
 #define   PMR_BM(v)     extract32(v, 4, 2)
 #define   BM_MANUAL     0
+#define   BM_VIDEO      3
 #define   PMR_DDDF(v)   extract32(v, 0, 2)
 #define   DDDF_16BPP    1
 #define   DDDF_ARGB     2
@@ -68,6 +69,7 @@
 #define PDPYR       (0x1c / 4)
 #define PDSA0R      (0x20 / 4)
 #define PDSA1R      (0x24 / 4)
+#define PDSA2R      (0x28 / 4)
 #define PSPXR       (0x30 / 4)
 #define PSPYR       (0x34 / 4)
 #define PTC2R       (0x48 / 4)
@@ -150,6 +152,17 @@ static uint32_t rcar_du_blend(uint32_t under, uint32_t over, unsigned alpha)
     return out;
 }
 
+/* A plane either has two buffers to flip, or the three of the video input */
+static hwaddr rcar_du_buffer(RCarDUChannel *ch, unsigned n)
+{
+    const uint32_t *p = &ch->du->regs[PLANE(n)];
+
+    if (PMR_BM(p[PMR]) == BM_VIDEO && ch->du->vin) {
+        return p[PDSA0R + rcar_vin_last_buffer(ch->du->vin)];
+    }
+    return p[ch->regs[DSSR] & DSSR_DFB(n) ? PDSA1R : PDSA0R];
+}
+
 /*
  * Draw a plane, or with a buffer instead of a surface, add everything to it
  * that the result depends on.
@@ -183,7 +196,7 @@ static void rcar_du_draw_plane(RCarDUChannel *ch, unsigned n,
     width = MIN(p[PDSXR] & 0xfff, surface_width(surface) - dx);
     height = MIN(p[PDSYR] & 0xfff, surface_height(surface) - dy);
     line = g_malloc(width * bpp + 1);
-    addr = p[ch->regs[DSSR] & DSSR_DFB(n) ? PDSA1R : PDSA0R];
+    addr = rcar_du_buffer(ch, n);
     addr += ((hwaddr)(p[PSPYR] & 0xffff) * stride + (p[PSPXR] & 0xfff)) * bpp;
 
     if (copy) {

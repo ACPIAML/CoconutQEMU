@@ -33,6 +33,7 @@
 #include "hw/arm/volvo_ihu.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "system/reset.h"
 
 #define CAR_TICK_MS         200
 
@@ -98,6 +99,7 @@ struct IHUCarState {
     DeviceState parent_obj;
 
     Chardev *subcpu;
+    DeviceState *camera;
     QEMUTimer *timer;
 
     /* What the guest knows. It takes no messages before it is active */
@@ -217,6 +219,9 @@ static void ihu_car_update(IHUCarState *s)
         }
         memcpy(sent, data, CAR_MAX_DATA);
         s->known |= BIT(i);
+        if (i == CAR_GEAR) {
+            volvo_ihu_camera_reverse(s->camera, s->gear == GEAR_R);
+        }
     }
 }
 
@@ -319,13 +324,17 @@ static void ihu_car_realize(DeviceState *dev, Error **errp)
 {
     IHUCarState *s = IHU_CAR(dev);
 
+    /* It has no bus that would reset it */
+    qemu_register_resettable(OBJECT(dev));
     s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, ihu_car_tick, s);
     timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + CAR_TICK_MS);
 }
 
-void volvo_ihu_car_connect(DeviceState *dev, Chardev *subcpu)
+void volvo_ihu_car_connect(DeviceState *dev, Chardev *subcpu,
+                           DeviceState *camera)
 {
     IHU_CAR(dev)->subcpu = subcpu;
+    IHU_CAR(dev)->camera = camera;
 }
 
 static void ihu_car_init(Object *obj)

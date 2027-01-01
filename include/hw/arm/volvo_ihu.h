@@ -21,7 +21,8 @@ void volvo_ihu_lvds_connect(Chardev *chr, DeviceState *display);
 void volvo_ihu_subcpu_connect(Chardev *chr, qemu_irq display_power,
                               DeviceState *dsp);
 qemu_irq volvo_ihu_subcpu_home_button(Chardev *chr);
-void volvo_ihu_subcpu_set_car(Chardev *chr, DeviceState *car);
+void volvo_ihu_subcpu_set_car(Chardev *chr, DeviceState *car,
+                              DeviceState *camera);
 /* Returns whether there was room for the message */
 bool volvo_ihu_subcpu_send(Chardev *chr, uint8_t cmd, uint8_t sub,
                            const uint8_t *data, int len);
@@ -29,8 +30,18 @@ bool volvo_ihu_subcpu_send(Chardev *chr, uint8_t cmd, uint8_t sub,
 /* Speed, gear and other signals of the car, sent through the sub-CPU */
 #define TYPE_IHU_CAR        "volvo-ihu-car"
 #define TYPE_IHU_EXECUTION  "volvo-ihu-execution"
-void volvo_ihu_car_connect(DeviceState *dev, Chardev *subcpu);
+void volvo_ihu_car_connect(DeviceState *dev, Chardev *subcpu,
+                           DeviceState *camera);
 void volvo_ihu_car_request(DeviceState *dev, uint8_t cmd, uint8_t sub);
+
+/* The parking cameras. Their picture goes to the SoC's video input */
+#define TYPE_IHU_CAMERA     "volvo-ihu-camera"
+void volvo_ihu_camera_connect(DeviceState *dev, Chardev *subcpu);
+void volvo_ihu_camera_request(DeviceState *dev, uint8_t cmd, uint8_t sub,
+                              const uint8_t *data, int len);
+void volvo_ihu_camera_reverse(DeviceState *dev, bool reverse);
+const uint32_t *volvo_ihu_camera_picture(void *opaque, unsigned *width,
+                                         unsigned *height);
 
 /* The car's Ethernet, with the module for mobile data at the other end */
 #define TYPE_IHU_VCM        "volvo-ihu-vcm"

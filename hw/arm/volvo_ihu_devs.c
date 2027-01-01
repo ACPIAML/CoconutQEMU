@@ -92,6 +92,7 @@ struct IHUSubCPU {
     qemu_irq display_power;
     DeviceState *dsp;
     DeviceState *car;
+    DeviceState *camera;
     Notifier powerdown;
     QEMUTimer *power_off;
     bool switching_off;
@@ -149,7 +150,10 @@ void volvo_ihu_subcpu_connect(Chardev *chr, qemu_irq display_power,
     vmstate_register_any(NULL, &vmstate_ihu_subcpu, s);
 }
 
-/* Requests with a fixed answer. volvo_ihu_car.c has those about the car */
+/*
+ * Requests with a fixed answer. volvo_ihu_car.c and volvo_ihu_camera.c have
+ * others
+ */
 static const struct {
     uint8_t cmd;
     uint8_t sub;
@@ -157,10 +161,8 @@ static const struct {
     uint8_t len;
     uint8_t data[SUBCPU_MAX_DATA];
 } subcpu_answers[] = {
-    /* The bootloader expects these */
-    { 0x96, 0x0b, 0x8b, 1, { 0 } },
+    /* The bootloader expects this */
     { 0x96, 0x1e, 0x9e, 1, { 0 } },
-    { 0x53, 0x05, 0x85, 1, { 0 } },
     /*
      * How the car is equipped. The sub-CPU sends this without being asked, and
      * the guest starts none of its applications before it has it. The values
@@ -272,9 +274,13 @@ bool volvo_ihu_subcpu_send(Chardev *chr, uint8_t cmd, uint8_t sub,
     return true;
 }
 
-void volvo_ihu_subcpu_set_car(Chardev *chr, DeviceState *car)
+void volvo_ihu_subcpu_set_car(Chardev *chr, DeviceState *car,
+                              DeviceState *camera)
 {
-    CHARDEV_IHU_SUBCPU(chr)->car = car;
+    IHUSubCPU *s = CHARDEV_IHU_SUBCPU(chr);
+
+    s->car = car;
+    s->camera = camera;
 }
 
 /* The guest learns which button is pressed, and 0 when none is any more */
@@ -458,6 +464,8 @@ static void ihu_subcpu_message(IHUSubCPU *s)
     }
     if (s->car) {
         volvo_ihu_car_request(s->car, s->buf[0], s->buf[1]);
+        volvo_ihu_camera_request(s->camera, s->buf[0], s->buf[1],
+                                 s->buf + SUBCPU_HEADER, data_len);
     }
     for (i = 0; i < ARRAY_SIZE(subcpu_answers); i++) {
         if (s->buf[0] == subcpu_answers[i].cmd &&

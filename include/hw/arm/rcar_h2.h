@@ -10,6 +10,7 @@
 #include "hw/display/rcar_2dg.h"
 #include "hw/display/rcar_fdp1.h"
 #include "hw/display/rcar_vcp3.h"
+#include "hw/display/rcar_vin.h"
 #include "hw/display/rcar_vsp1.h"
 #include "hw/display/rcar_du.h"
 #include "hw/audio/rcar_sound.h"
@@ -65,6 +66,7 @@ struct RCarH2State {
     RCarFDP1State fdp1[3];
     RCarVSP1State vsps;
     RCarDUState du;
+    RCarVINState vin;
     RCarQSPIState qspi;
     RCarI2CState i2c[RCAR_H2_NUM_I2C];
     RCarMMCIFState mmcif[RCAR_H2_NUM_MMCIF];

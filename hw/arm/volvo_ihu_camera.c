@@ -5,13 +5,14 @@
  * the IHU and is told through the sub-CPU what it should show:
  *
  *   96 8b   answer to 96 0b: bit 5 user on, bit 6 day or night; language,
- *           camera on or off, kind of camera, and the user's number
- *   53 12   the guest wants a view, 0 is none. It asks for one as soon as the
- *           car is in reverse, and decides itself how long it stays
+ *           whether to show the camera at once, kind of camera, and the
+ *           user's number
+ *   53 12   the guest wants a view, 0 is none. Windows CE asks for one as soon
+ *           as the car is in reverse, and decides itself how long it stays
  *   53 85   the view that is shown from now on, also the answer to 53 05
  *   53 84   answer to 53 02: state of the cameras and of the connection to them
- *   53 15   the guest has started. Before this it does not ask for a view: it
- *           is told when there is one
+ *   53 15   the guest has started. Before this it has to be told when the car
+ *           goes into reverse and out of it
  *
  * The picture is a test pattern. Zoom and guide lines, which the control unit
  * would add, do not change it.
@@ -40,7 +41,9 @@ struct IHUCameraState {
 
     Chardev *subcpu;
     uint8_t view;
-    bool started;               /* the guest asks for views */
+    bool asked;                 /* the guest takes messages about views */
+    bool started;               /* and decides by itself */
+    bool reverse;
     uint32_t frame;
 
     /* Set by the user */
@@ -106,8 +109,11 @@ void volvo_ihu_camera_request(DeviceState *dev, uint8_t cmd, uint8_t sub,
     switch (cmd << 8 | sub) {
     case 0x960b:
         {
-            const uint8_t start[] = { 0x20, 0, !!s->kind, s->kind, 0 };
+            const uint8_t start[] = {
+                0x20, 0, s->kind && s->reverse, s->kind, 0
+            };
 
+            s->asked = true;
             volvo_ihu_subcpu_send(s->subcpu, cmd, 0x8b, start, sizeof(start));
         }
         break;
@@ -131,13 +137,14 @@ void volvo_ihu_camera_request(DeviceState *dev, uint8_t cmd, uint8_t sub,
     }
 }
 
-/* The gear has changed, and the guest knows it */
+/* Called again and again with what the gear is */
 void volvo_ihu_camera_reverse(DeviceState *dev, bool reverse)
 {
     IHUCameraState *s = IHU_CAMERA(dev);
     uint8_t view = reverse ? VIEW_REAR : VIEW_NONE;
 
-    if (s->kind && !s->started && s->view != view) {
+    s->reverse = reverse;
+    if (s->kind && s->asked && !s->started && s->view != view) {
         s->view = view;
         ihu_camera_tell(s, 0x85, view, 0, 1);
     }
@@ -153,6 +160,7 @@ static void ihu_camera_reset_hold(Object *obj, ResetType type)
     IHUCameraState *s = IHU_CAMERA(obj);
 
     s->view = VIEW_NONE;
+    s->asked = false;
     s->started = false;
 }
 
@@ -174,11 +182,12 @@ static void ihu_camera_init(Object *obj)
 /* As with the car, what the user has set is not part of a snapshot */
 static const VMStateDescription vmstate_ihu_camera = {
     .name = "ihu-camera",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(view, IHUCameraState),
         VMSTATE_BOOL(started, IHUCameraState),
+        VMSTATE_BOOL_V(asked, IHUCameraState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

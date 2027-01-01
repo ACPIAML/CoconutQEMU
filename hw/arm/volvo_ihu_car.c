@@ -219,9 +219,6 @@ static void ihu_car_update(IHUCarState *s)
         }
         memcpy(sent, data, CAR_MAX_DATA);
         s->known |= BIT(i);
-        if (i == CAR_GEAR) {
-            volvo_ihu_camera_reverse(s->camera, s->gear == GEAR_R);
-        }
     }
 }
 
@@ -235,6 +232,7 @@ static void ihu_car_tick(void *opaque)
         s->fuel_nl += (uint64_t)s->fuel_use * CAR_TICK_MS * 10 / 36;
     }
     ihu_car_update(s);
+    volvo_ihu_camera_reverse(s->camera, s->gear == GEAR_R);
     ihu_car_update_time(s);
     timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + CAR_TICK_MS);
 }
